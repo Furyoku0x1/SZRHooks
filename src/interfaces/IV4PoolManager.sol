@@ -20,6 +20,9 @@ struct V4ModifyLiquidityParams {
 
 /// @notice Minimal Uniswap v4 PoolManager interface (exact ABI match to `v4-core`).
 interface IV4PoolManager {
+    function initialize(V4PoolKey memory key, uint160 sqrtPriceX96)
+        external
+        returns (int24 tick);
     function unlock(bytes calldata data) external returns (bytes memory);
 
     function modifyLiquidity(

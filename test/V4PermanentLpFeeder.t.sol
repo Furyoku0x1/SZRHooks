@@ -58,15 +58,30 @@ contract MockV4PoolManager is IV4PoolManager {
     mapping(address currency => int256) internal deltas;
     mapping(bytes32 posId => PosState) public posStates;
 
-    // Configurable principal ratio per unit of liquidity (1:1 by default).
+    // Configurable principal ratio per unit of liquidity (1:1 by default), OR real sqrtPriceX96.
     mapping(bytes32 poolId => uint256) public rate0;
     mapping(bytes32 poolId => uint256) public rate1;
+    mapping(bytes32 poolId => uint160) public sqrtPriceX96Of;
+    mapping(bytes32 poolId => bool) public initialized;
 
     error AlreadyUnlocked();
     error NotUnlocked();
     error CurrencyNotSettled();
+    error AlreadyInitialized();
 
     receive() external payable { }
+
+    function initialize(V4PoolKey memory key, uint160 sqrtPriceX96)
+        external
+        override
+        returns (int24)
+    {
+        bytes32 pid = keccak256(abi.encode(key));
+        if (initialized[pid]) revert AlreadyInitialized();
+        initialized[pid] = true;
+        sqrtPriceX96Of[pid] = sqrtPriceX96;
+        return 0;
+    }
 
     function setRates(V4PoolKey calldata key, uint256 r0, uint256 r1) external {
         bytes32 pid = keccak256(abi.encode(key));
@@ -139,18 +154,30 @@ contract MockV4PoolManager is IV4PoolManager {
         returns (int128 p0, int128 p1)
     {
         bytes32 pid = keccak256(abi.encode(key));
-        uint256 r0 = rate0[pid] == 0 ? 1 : rate0[pid];
-        uint256 r1 = rate1[pid] == 0 ? 1 : rate1[pid];
+        uint256 a0;
+        uint256 a1;
+        uint256 absL = liquidityDelta >= 0 ? uint256(liquidityDelta) : uint256(-liquidityDelta);
+        if (initialized[pid]) {
+            uint256 sp = sqrtPriceX96Of[pid];
+            uint256 q96 = 1 << 96;
+            // Exact full-range Uniswap v4 token amounts: amount0 = L * Q96 / sqrtP, amount1 = L * sqrtP / Q96
+            a0 = (absL * q96) / sp;
+            a1 = (absL * sp) / q96;
+        } else {
+            uint256 r0 = rate0[pid] == 0 ? 1 : rate0[pid];
+            uint256 r1 = rate1[pid] == 0 ? 1 : rate1[pid];
+            a0 = absL * r0;
+            a1 = absL * r1;
+        }
+
         if (liquidityDelta > 0) {
-            uint128 addL = uint128(uint256(liquidityDelta));
-            st.liquidity += addL;
-            p0 = -int128(uint128(uint256(addL) * r0));
-            p1 = -int128(uint128(uint256(addL) * r1));
+            st.liquidity += uint128(absL);
+            p0 = -int128(uint128(a0));
+            p1 = -int128(uint128(a1));
         } else if (liquidityDelta < 0) {
-            uint128 remL = uint128(uint256(-liquidityDelta));
-            st.liquidity -= remL;
-            p0 = int128(uint128(uint256(remL) * r0));
-            p1 = int128(uint128(uint256(remL) * r1));
+            st.liquidity -= uint128(absL);
+            p0 = int128(uint128(a0));
+            p1 = int128(uint128(a1));
         }
     }
 
