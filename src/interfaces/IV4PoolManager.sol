@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+/// @notice Minimal Uniswap v4 PoolKey matching `v4-core/types/PoolKey.sol` ABI layout verbatim.
+struct V4PoolKey {
+    address currency0;
+    address currency1;
+    uint24 fee;
+    int24 tickSpacing;
+    address hooks;
+}
+
+/// @notice Minimal Uniswap v4 ModifyLiquidityParams matching `v4-core/interfaces/IPoolManager.sol`.
+struct V4ModifyLiquidityParams {
+    int24 tickLower;
+    int24 tickUpper;
+    int256 liquidityDelta;
+    bytes32 salt;
+}
+
+/// @notice Minimal Uniswap v4 PoolManager interface (exact ABI match to `v4-core`).
+interface IV4PoolManager {
+    function unlock(bytes calldata data) external returns (bytes memory);
+
+    function modifyLiquidity(
+        V4PoolKey memory key,
+        V4ModifyLiquidityParams memory params,
+        bytes calldata hookData
+    ) external returns (int256 callerDelta, int256 feesAccrued);
+
+    function sync(address currency) external;
+    function settle() external payable returns (uint256 paid);
+    function take(address currency, address to, uint256 amount) external;
+}
+
+interface IV4UnlockCallback {
+    function unlockCallback(bytes calldata data) external returns (bytes memory);
+}
+
+interface IWETH {
+    function deposit() external payable;
+}
