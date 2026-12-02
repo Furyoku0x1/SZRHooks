@@ -3,6 +3,16 @@ pragma solidity 0.8.30;
 
 interface IIndexPoolFactory {
     function isPool(address pool) external view returns (bool);
+    function protocol() external view returns (address);
+    function create(
+        string memory name,
+        string memory symbol,
+        address[] memory tokens,
+        uint256[] memory weights,
+        uint256 swapFee,
+        address hook,
+        uint32 hookGas
+    ) external returns (address pool);
 }
 
 interface IIndexPool {
@@ -13,6 +23,8 @@ interface IIndexPool {
     function tokens() external view returns (address[] memory);
     function weights() external view returns (uint256[] memory);
     function balances() external view returns (uint256[] memory);
+
+    function start(uint256[] calldata amounts, uint256 shares, uint256 deadline) external;
 
     function swap(
         address tokenIn,

@@ -1,0 +1,1050 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
+import { ReentrancyGuardTransient } from "solady/utils/ReentrancyGuardTransient.sol";
+import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
+import { DaoTreasuryHook } from "./DaoTreasuryHook.sol";
+import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IIndexPool.sol";
+import { IPostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol";
+
+/// @notice Single-sided multi-currency fair-launch bootstrapper & atomic post-launch hook
+/// activator for SZR `IndexPool`s.
+/// @dev Recreates a Uniswap v4 single-sided launch position across 2–8 basket assets with $0
+/// upfront quote capital:
+///   1. `createLaunch` deploys an unstarted `IndexPool` wired to the final immutable `postHook`
+///      (e.g. `DaoTreasuryHook`), escrows 100% `newToken` (`saleAllocation + lpReserve`), and
+///      opens a buy-only virtual-liquidity curve `[P_start, P_grad]` with configurable liquidity
+///      targets, capital splits, imbalance-fee weight steering, and anti-snipe fee decay.
+///   2. Upon reaching 100% hard-cap (or meeting `minGraduationBps` soft-cap at `deadline`),
+///      graduation atomically calls `IndexPool.start()` at the exact closing curve price (zero
+///      price jump), splits raised quote tokens per `(lpQuoteBps, bufferQuoteBps,
+///      treasuryQuoteBps)`, activates `postHook` (including configuring `DaoTreasuryHook`,
+///      funding day-0 buyback buffers, and locking minted `IDX` POL), and unlocks buyer `claim()`.
+///   3. If the launch misses its liquidity target by `deadline`, `expire()` returns 100% of
+///      escrowed `newToken` to the creator and opens exact 1:1 `refund()` in every buyer's
+///      original quote currency(ies).
+contract IndexFairLaunch is ReentrancyGuardTransient {
+    using FixedPointMathLib for uint256;
+
+    enum LaunchState {
+        ACTIVE,
+        GRADUATED,
+        EXPIRED
+    }
+
+    enum PostHookMode {
+        NONE,
+        DAO_TREASURY,
+        CUSTOM_CALLBACK
+    }
+
+    struct LaunchParams {
+        string poolName;
+        string poolSymbol;
+        address[] tokens;
+        uint256[] weights;
+        uint128[] quoteTargets;
+        uint256 poolSwapFee;
+        address newToken;
+        address postHook;
+        uint32 hookGas;
+        PostHookMode postHookMode;
+        uint64 deadline;
+        uint64 lpUnlockTime;
+        address lpRecipient;
+        address treasuryRecipient;
+        uint16 lpQuoteBps;
+        uint16 bufferQuoteBps;
+        uint16 treasuryQuoteBps;
+        uint16 minGraduationBps;
+        bool burnUnsold;
+        uint32 feeDecayDuration;
+        uint16 startFeeBps;
+        uint16 baseFeeBps;
+        uint16 maxImbalanceFeeBps;
+        uint32 walletCapDuration;
+        uint128 maxBuyPerWallet;
+        uint128 saleAllocation;
+        uint256 priceMultipleWad;
+        uint256 initialShares;
+        bytes customInitData;
+    }
+
+    struct DaoPostConfig {
+        address daoManager;
+        address recipient;
+        DaoTreasuryHook.Mode mode;
+        uint16 absorptionBps;
+        uint16 maxPremiumBps;
+        uint16 donateSplitBps;
+        uint32 twapWindow;
+        bool stakeLpInHook;
+        bool autoHarvest;
+        uint16 minHarvestBps;
+        uint128[] maxPerSwap;
+        uint128[] maxPerDay;
+    }
+
+    struct LaunchConfig {
+        address indexPool;
+        address creator;
+        address newToken;
+        address postHook;
+        PostHookMode postHookMode;
+        LaunchState state;
+        uint8 tokenCount;
+        uint8 newIndex;
+        uint64 newWeight;
+        uint64 startTime;
+        uint64 deadline;
+        uint64 lpUnlockTime;
+        address lpRecipient;
+        address treasuryRecipient;
+        uint16 lpQuoteBps;
+        uint16 bufferQuoteBps;
+        uint16 treasuryQuoteBps;
+        uint16 minGraduationBps;
+        bool burnUnsold;
+        uint32 feeDecayDuration;
+        uint16 startFeeBps;
+        uint16 baseFeeBps;
+        uint16 maxImbalanceFeeBps;
+        uint32 walletCapDuration;
+        uint128 maxBuyPerWallet;
+        uint128 saleAllocation;
+        uint128 lpReserve;
+        uint128 remainingSale;
+        uint128 virtualU;
+        uint128 virtualS;
+        uint256 progressU;
+        uint256 invariantL2;
+        uint256 initialShares;
+    }
+
+    struct QuoteAsset {
+        address token;
+        uint8 poolIndex;
+        uint64 quoteWeightWad;
+        uint128 target;
+        uint128 raised;
+        uint128 accruedFees;
+    }
+
+    struct DaoStoredConfig {
+        address daoManager;
+        address recipient;
+        DaoTreasuryHook.Mode mode;
+        uint16 absorptionBps;
+        uint16 maxPremiumBps;
+        uint16 donateSplitBps;
+        uint32 twapWindow;
+        bool stakeLpInHook;
+        bool autoHarvest;
+        uint16 minHarvestBps;
+    }
+
+    uint256 public constant WAD = 1e18;
+    uint256 public constant BPS = 10_000;
+    address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
+    uint64 public constant PERMANENT_LOCK = type(uint64).max;
+
+    uint256 public constant MIN_PRICE_MULTIPLE = 1.25e18;
+    uint256 public constant MAX_PRICE_MULTIPLE = 100e18;
+    uint256 public constant MIN_LP_QUOTE_BPS = 5000;
+    uint256 public constant MAX_START_FEE_BPS = 5000;
+    uint256 public constant MAX_BASE_FEE_BPS = 500;
+    uint256 public constant MAX_IMBALANCE_FEE_BPS = 500;
+    /// Protocol cut on launch buy fees, matching `IndexPool.PROTOCOL_CUT_BPS`.
+    uint256 public constant PROTOCOL_FEE_BPS = 1500;
+    uint256 public constant MIN_START_SHARES = 1e12;
+    uint256 internal constant MIN_BALANCE_WAD = 1e6;
+
+    IIndexPoolFactory public immutable factory;
+    address public immutable protocol;
+
+    uint256 public launchCount;
+    mapping(uint256 id => LaunchConfig) internal _launches;
+    mapping(uint256 id => QuoteAsset[]) internal _quotes;
+    mapping(uint256 id => mapping(address token => uint8)) internal _quoteSlot;
+    mapping(uint256 id => DaoStoredConfig) internal _daoConfigs;
+    mapping(uint256 id => mapping(address token => uint128)) internal _daoMaxSwap;
+    mapping(uint256 id => mapping(address token => uint128)) internal _daoMaxDay;
+    mapping(uint256 id => bytes) internal _customInitData;
+
+    /// Escrowed `newToken` purchased by each buyer (claimable after `GRADUATED`).
+    mapping(uint256 id => mapping(address buyer => uint256)) public purchasedNew;
+    /// Exact net principal contributed per buyer per quote token (1:1 refundable on `EXPIRED`).
+    mapping(uint256 id => mapping(address buyer => mapping(address quoteToken => uint256)))
+        public contributed;
+    /// Locked `IDX` LP shares held by this contract when not staked into `DaoTreasuryHook`.
+    mapping(uint256 id => uint256) public lockedLp;
+
+    error ZeroAddress();
+    error UnknownLaunch();
+    error InvalidConfig();
+    error InvalidState();
+    error UnknownToken();
+    error Expired();
+    error NotExpired();
+    error SoftCapNotMet();
+    error SoftCapMet();
+    error QuoteCapReached();
+    error WalletCapExceeded();
+    error ZeroAmount();
+    error Slippage();
+    error TransferMismatch();
+    error NothingToClaim();
+    error NotRecipient();
+    error LpLocked();
+    error InsufficientBalance();
+
+    event LaunchCreated(
+        uint256 indexed launchId,
+        address indexed indexPool,
+        address indexed newToken,
+        address creator,
+        address postHook,
+        uint128 saleAllocation,
+        uint128 lpReserve
+    );
+    event Bought(
+        uint256 indexed launchId,
+        address indexed beneficiary,
+        address indexed quoteToken,
+        uint256 grossIn,
+        uint256 netIn,
+        uint256 fee,
+        uint256 newOut,
+        uint256 progressU
+    );
+    event Graduated(
+        uint256 indexed launchId,
+        address indexed indexPool,
+        uint256 fillRatioWad,
+        uint256 lpNewUsed,
+        uint256 lpSharesMinted
+    );
+    event Claimed(uint256 indexed launchId, address indexed buyer, uint256 newAmount);
+    event LaunchExpired(uint256 indexed launchId, uint256 newReturnedToCreator);
+    event Refunded(uint256 indexed launchId, address indexed buyer);
+    event LpWithdrawn(uint256 indexed launchId, address indexed to, uint256 shares);
+
+    constructor(IIndexPoolFactory factory_) {
+        if (address(factory_) == address(0)) revert ZeroAddress();
+        factory = factory_;
+        protocol = factory_.protocol();
+    }
+
+    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
+        return false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Launch Creation
+    // -------------------------------------------------------------------------
+
+    /// @notice Creates a 1-sided multi-currency fair launch and deploys its unstarted `IndexPool`
+    /// already wired to `params.postHook`. Pulls `saleAllocation + lpReserve` of `newToken` only.
+    function createLaunch(LaunchParams calldata params, DaoPostConfig calldata daoCfg)
+        external
+        nonReentrant
+        returns (uint256 launchId)
+    {
+        _validateLaunchParams(params, daoCfg);
+
+        address pool = factory.create(
+            params.poolName,
+            params.poolSymbol,
+            params.tokens,
+            params.weights,
+            params.poolSwapFee,
+            params.postHook,
+            params.hookGas
+        );
+
+        launchId = launchCount++;
+        LaunchConfig storage cfg = _launches[launchId];
+        cfg.indexPool = pool;
+        cfg.creator = msg.sender;
+        cfg.newToken = params.newToken;
+        cfg.postHook = params.postHook;
+        cfg.postHookMode = params.postHookMode;
+        cfg.state = LaunchState.ACTIVE;
+        cfg.tokenCount = uint8(params.tokens.length);
+        cfg.startTime = uint64(block.timestamp);
+        cfg.deadline = params.deadline;
+        cfg.lpUnlockTime = params.lpUnlockTime;
+        cfg.lpRecipient = params.lpRecipient;
+        cfg.treasuryRecipient = params.treasuryRecipient;
+        cfg.lpQuoteBps = params.lpQuoteBps;
+        cfg.bufferQuoteBps = params.bufferQuoteBps;
+        cfg.treasuryQuoteBps = params.treasuryQuoteBps;
+        cfg.minGraduationBps = params.minGraduationBps;
+        cfg.burnUnsold = params.burnUnsold;
+        cfg.feeDecayDuration = params.feeDecayDuration;
+        cfg.startFeeBps = params.startFeeBps;
+        cfg.baseFeeBps = params.baseFeeBps;
+        cfg.maxImbalanceFeeBps = params.maxImbalanceFeeBps;
+        cfg.walletCapDuration = params.walletCapDuration;
+        cfg.maxBuyPerWallet = params.maxBuyPerWallet;
+        cfg.initialShares = params.initialShares;
+
+        _initQuotesAndCurve(launchId, cfg, params);
+        if (params.postHookMode == PostHookMode.DAO_TREASURY) {
+            _storeDaoConfig(launchId, params.tokens, daoCfg);
+        } else if (
+            params.postHookMode == PostHookMode.CUSTOM_CALLBACK
+                && params.customInitData.length != 0
+        ) {
+            _customInitData[launchId] = params.customInitData;
+        }
+
+        uint256 totalNew = uint256(cfg.saleAllocation) + uint256(cfg.lpReserve);
+        _pullExact(cfg.newToken, msg.sender, totalNew);
+
+        emit LaunchCreated(
+            launchId,
+            pool,
+            cfg.newToken,
+            msg.sender,
+            cfg.postHook,
+            cfg.saleAllocation,
+            cfg.lpReserve
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Buy-Only 1-Sided Curve
+    // -------------------------------------------------------------------------
+
+    /// @notice Buys `newToken` along the 1-sided multi-currency curve using any basket `quoteToken`.
+    /// Clamps automatically to remaining cap on the final fill and auto-graduates at 100%.
+    function buy(
+        uint256 launchId,
+        address quoteToken,
+        uint256 maxQuoteIn,
+        uint256 minNewOut,
+        address beneficiary,
+        uint256 deadline
+    ) external nonReentrant returns (uint256 grossIn, uint256 newOut) {
+        if (block.timestamp > deadline) revert Expired();
+        if (maxQuoteIn == 0) revert ZeroAmount();
+        if (beneficiary == address(0) || beneficiary == address(this)) revert ZeroAddress();
+
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
+        if (block.timestamp > cfg.deadline) revert Expired();
+
+        uint8 slot = _quoteSlot[launchId][quoteToken];
+        if (slot == 0) revert UnknownToken();
+
+        (uint256 netIn, uint256 fee) =
+            _fillQuoteBuy(launchId, cfg, slot - 1, quoteToken, maxQuoteIn, beneficiary);
+        grossIn = netIn + fee;
+
+        bool allFilled;
+        (newOut, allFilled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
+        emit Bought(
+            launchId, beneficiary, quoteToken, grossIn, netIn, fee, newOut, cfg.progressU
+        );
+
+        if (allFilled) _graduate(launchId, cfg, WAD, true);
+    }
+
+    function _fillQuoteBuy(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        uint8 idx,
+        address quoteToken,
+        uint256 maxQuoteIn,
+        address beneficiary
+    ) internal returns (uint256 netIn, uint256 fee) {
+        QuoteAsset storage qa = _quotes[launchId][idx];
+        uint256 room = uint256(qa.target) - uint256(qa.raised);
+        if (room == 0) revert QuoteCapReached();
+
+        uint256 grossIn;
+        (grossIn, netIn, fee) = _sizeBuy(maxQuoteIn, room, _currentBuyFeeBps(cfg, qa));
+        if (netIn == 0) revert ZeroAmount();
+
+        _pullExact(quoteToken, msg.sender, grossIn);
+        qa.raised += uint128(netIn);
+        qa.accruedFees += uint128(fee);
+        contributed[launchId][beneficiary][quoteToken] += netIn;
+    }
+
+    function _recordBuy(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        address beneficiary,
+        uint256 minNewOut
+    ) internal returns (uint256 newOut, bool allFilled) {
+        uint256 newU;
+        (newU, allFilled) = _recomputeProgress(launchId);
+        newOut = _advanceCurve(cfg, newU, allFilled);
+        if (newOut < minNewOut) revert Slippage();
+
+        uint256 nextPurchased = purchasedNew[launchId][beneficiary] + newOut;
+        if (
+            cfg.maxBuyPerWallet != 0
+                && block.timestamp < uint256(cfg.startTime) + cfg.walletCapDuration
+                && nextPurchased > cfg.maxBuyPerWallet
+        ) revert WalletCapExceeded();
+        purchasedNew[launchId][beneficiary] = nextPurchased;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Graduation, Claims, Expiry & 1:1 Refunds
+    // -------------------------------------------------------------------------
+
+    /// @notice Permissionlessly graduates a launch once 100% hard-cap is met, or once `deadline`
+    /// has passed and every quote asset met `minGraduationBps` soft-cap.
+    function graduate(uint256 launchId) external nonReentrant {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
+
+        (uint256 fMinWad, bool allFilled) = _minFillRatio(launchId);
+        if (allFilled) {
+            _graduate(launchId, cfg, WAD, true);
+            return;
+        }
+        if (block.timestamp <= cfg.deadline) revert SoftCapNotMet();
+        if (
+            cfg.minGraduationBps == 0
+                || fMinWad < uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
+        ) revert SoftCapNotMet();
+
+        _graduate(launchId, cfg, fMinWad, false);
+    }
+
+    /// @notice Claims a buyer's escrowed `newToken` allocation after graduation.
+    function claim(uint256 launchId) external nonReentrant returns (uint256 amount) {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.GRADUATED) revert InvalidState();
+        amount = purchasedNew[launchId][msg.sender];
+        if (amount == 0) revert NothingToClaim();
+        purchasedNew[launchId][msg.sender] = 0;
+        SafeTransferLib.safeTransfer(cfg.newToken, msg.sender, amount);
+        emit Claimed(launchId, msg.sender, amount);
+    }
+
+    /// @notice Permissionlessly expires a launch after `deadline` if liquidity targets were not met.
+    /// Returns 100% of escrowed `newToken` to `creator`, settles buy fees, and opens 1:1 refunds.
+    function expire(uint256 launchId) external nonReentrant {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
+        if (block.timestamp <= cfg.deadline) revert NotExpired();
+
+        (uint256 fMinWad, bool allFilled) = _minFillRatio(launchId);
+        if (allFilled) revert SoftCapMet();
+        if (
+            cfg.minGraduationBps != 0
+                && fMinWad >= uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
+        ) revert SoftCapMet();
+
+        cfg.state = LaunchState.EXPIRED;
+
+        // Settle buy fees to protocol + treasuryRecipient; 100% of `raised` stays for 1:1 refunds.
+        QuoteAsset[] storage qs = _quotes[launchId];
+        for (uint256 i; i < qs.length; i++) {
+            uint256 fees = qs[i].accruedFees;
+            if (fees == 0) continue;
+            qs[i].accruedFees = 0;
+            uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
+            if (protoCut != 0) SafeTransferLib.safeTransfer(qs[i].token, protocol, protoCut);
+            uint256 remFee = fees - protoCut;
+            if (remFee != 0) {
+                SafeTransferLib.safeTransfer(qs[i].token, cfg.treasuryRecipient, remFee);
+            }
+        }
+
+        uint256 totalNew = uint256(cfg.saleAllocation) + uint256(cfg.lpReserve);
+        SafeTransferLib.safeTransfer(cfg.newToken, cfg.creator, totalNew);
+        emit LaunchExpired(launchId, totalNew);
+    }
+
+    /// @notice Refunds 100% of a buyer's net contributed quote token(s) after launch expiration.
+    function refund(uint256 launchId) external nonReentrant {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.EXPIRED) revert InvalidState();
+
+        QuoteAsset[] storage qs = _quotes[launchId];
+        bool any;
+        for (uint256 i; i < qs.length; i++) {
+            address tok = qs[i].token;
+            uint256 amt = contributed[launchId][msg.sender][tok];
+            if (amt == 0) continue;
+            any = true;
+            contributed[launchId][msg.sender][tok] = 0;
+            qs[i].raised -= uint128(amt);
+            SafeTransferLib.safeTransfer(tok, msg.sender, amt);
+        }
+        if (!any) revert NothingToClaim();
+        purchasedNew[launchId][msg.sender] = 0;
+        emit Refunded(launchId, msg.sender);
+    }
+
+    /// @notice Withdraws unlocked `IDX` LP shares held by this contract (`NONE`/`CUSTOM_CALLBACK`,
+    /// or `DAO_TREASURY` with `stakeLpInHook == false`). Reverts forever if permanently locked.
+    function withdrawUnlockedLp(uint256 launchId, address to, uint256 shares)
+        external
+        nonReentrant
+    {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.GRADUATED) revert InvalidState();
+        if (msg.sender != cfg.lpRecipient) revert NotRecipient();
+        if (to == address(0) || to == address(this)) revert ZeroAddress();
+        if (shares == 0) revert ZeroAmount();
+        if (block.timestamp < cfg.lpUnlockTime) revert LpLocked();
+        uint256 avail = lockedLp[launchId];
+        if (shares > avail) revert InsufficientBalance();
+        lockedLp[launchId] = avail - shares;
+        SafeTransferLib.safeTransfer(cfg.indexPool, to, shares);
+        emit LpWithdrawn(launchId, to, shares);
+    }
+
+    // -------------------------------------------------------------------------
+    // Views
+    // -------------------------------------------------------------------------
+
+    function launchOf(uint256 launchId) external view returns (LaunchConfig memory) {
+        return _launches[launchId];
+    }
+
+    function quotesOf(uint256 launchId) external view returns (QuoteAsset[] memory) {
+        return _quotes[launchId];
+    }
+
+    function currentBuyFeeBps(uint256 launchId, address quoteToken)
+        external
+        view
+        returns (uint256)
+    {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        uint8 slot = _quoteSlot[launchId][quoteToken];
+        if (slot == 0) revert UnknownToken();
+        return _currentBuyFeeBps(cfg, _quotes[launchId][slot - 1]);
+    }
+
+    /// @notice Current normalized spot price on the 1-sided curve (WAD normalized quote per raw
+    /// `newToken`, scaled by `WAD` for precision).
+    function curveSpotPriceWad(uint256 launchId) external view returns (uint256) {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        return (cfg.progressU + cfg.virtualU)
+        .fullMulDiv(WAD, uint256(cfg.remainingSale) + cfg.virtualS);
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Initialization
+    // -------------------------------------------------------------------------
+
+    function _validateLaunchParams(LaunchParams calldata p, DaoPostConfig calldata daoCfg)
+        internal
+        view
+    {
+        uint256 n = p.tokens.length;
+        if (n < 2 || n > 8 || p.weights.length != n || p.quoteTargets.length != n) {
+            revert InvalidConfig();
+        }
+        if (p.deadline <= block.timestamp) revert InvalidConfig();
+        if (p.lpRecipient == address(0) || p.lpRecipient == address(this)) {
+            revert ZeroAddress();
+        }
+        if (p.treasuryRecipient == address(0) || p.treasuryRecipient == address(this)) {
+            revert ZeroAddress();
+        }
+        if (
+            p.lpUnlockTime != 0 && p.lpUnlockTime != PERMANENT_LOCK
+                && p.lpUnlockTime <= block.timestamp
+        ) revert InvalidConfig();
+        if (
+            p.lpQuoteBps < MIN_LP_QUOTE_BPS
+                || uint256(p.lpQuoteBps) + p.bufferQuoteBps + p.treasuryQuoteBps != BPS
+        ) revert InvalidConfig();
+        if (p.bufferQuoteBps != 0 && p.postHookMode != PostHookMode.DAO_TREASURY) {
+            revert InvalidConfig();
+        }
+        if (p.minGraduationBps >= BPS) revert InvalidConfig();
+        if (p.baseFeeBps > MAX_BASE_FEE_BPS || p.startFeeBps > MAX_START_FEE_BPS) {
+            revert InvalidConfig();
+        }
+        if (p.startFeeBps < p.baseFeeBps || p.maxImbalanceFeeBps > MAX_IMBALANCE_FEE_BPS) {
+            revert InvalidConfig();
+        }
+        if (p.saleAllocation == 0 || p.saleAllocation > type(uint112).max) {
+            revert InvalidConfig();
+        }
+        if (p.priceMultipleWad < MIN_PRICE_MULTIPLE || p.priceMultipleWad > MAX_PRICE_MULTIPLE)
+        {
+            revert InvalidConfig();
+        }
+        if (
+            p.initialShares != 0
+                && (p.initialShares < MIN_START_SHARES || p.initialShares > type(uint128).max)
+        ) revert InvalidConfig();
+
+        if (p.postHookMode == PostHookMode.DAO_TREASURY) {
+            if (p.postHook == address(0) || daoCfg.daoManager == address(0)) {
+                revert ZeroAddress();
+            }
+            if (daoCfg.maxPerSwap.length != n || daoCfg.maxPerDay.length != n) {
+                revert InvalidConfig();
+            }
+            if (
+                daoCfg.mode == DaoTreasuryHook.Mode.DONATE_TO_POOL
+                    && (daoCfg.stakeLpInHook || daoCfg.autoHarvest)
+            ) revert InvalidConfig();
+        } else if (p.postHookMode == PostHookMode.CUSTOM_CALLBACK) {
+            if (p.postHook == address(0)) revert ZeroAddress();
+        }
+    }
+
+    function _initQuotesAndCurve(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        LaunchParams calldata p
+    ) internal {
+        uint256 newWeight = _initQuotes(launchId, cfg, p);
+        _initCurve(cfg, p, newWeight);
+    }
+
+    function _initQuotes(uint256 launchId, LaunchConfig storage cfg, LaunchParams calldata p)
+        internal
+        returns (uint256 newWeight)
+    {
+        uint256 n = p.tokens.length;
+        bool foundNew;
+        for (uint256 i; i < n; i++) {
+            if (p.tokens[i] == p.newToken) {
+                foundNew = true;
+                cfg.newIndex = uint8(i);
+                newWeight = p.weights[i];
+                cfg.newWeight = uint64(newWeight);
+                if (p.quoteTargets[i] != 0) revert InvalidConfig();
+            } else if (p.quoteTargets[i] == 0) {
+                revert InvalidConfig();
+            }
+        }
+        if (!foundNew) revert UnknownToken();
+
+        uint256 quoteWeightTotal = WAD - newWeight;
+        uint256 minLpScale = p.minGraduationBps == 0 ? BPS : p.minGraduationBps;
+        for (uint256 i; i < n; i++) {
+            if (i == cfg.newIndex) continue;
+            address tok = p.tokens[i];
+            uint128 target = p.quoteTargets[i];
+            // Pre-verify minimum `IndexPool.start()` balance even at soft-cap + lpQuoteBps.
+            uint256 minStartAmt =
+                uint256(target).fullMulDiv(minLpScale, BPS).fullMulDiv(p.lpQuoteBps, BPS);
+            if (minStartAmt < _minPoolStartRaw(tok)) revert InvalidConfig();
+
+            _quotes[launchId].push(
+                QuoteAsset({
+                    token: tok,
+                    poolIndex: uint8(i),
+                    quoteWeightWad: uint64(p.weights[i].fullMulDiv(WAD, quoteWeightTotal)),
+                    target: target,
+                    raised: 0,
+                    accruedFees: 0
+                })
+            );
+            _quoteSlot[launchId][tok] = uint8(_quotes[launchId].length);
+        }
+    }
+
+    function _initCurve(LaunchConfig storage cfg, LaunchParams calldata p, uint256 newWeight)
+        internal
+    {
+        uint256 sqrtR = FixedPointMathLib.sqrt(p.priceMultipleWad * WAD);
+        uint256 vU = WAD.fullMulDiv(WAD, sqrtR - WAD);
+        uint256 vS = uint256(p.saleAllocation).fullMulDiv(vU, WAD);
+        uint256 lpRes = uint256(p.saleAllocation)
+            .fullMulDiv(p.lpQuoteBps, BPS)
+            .fullMulDiv(newWeight, WAD - newWeight)
+            .fullMulDiv(WAD, sqrtR);
+        if (lpRes < _minPoolStartRaw(p.newToken) || lpRes > type(uint128).max) {
+            revert InvalidConfig();
+        }
+
+        cfg.saleAllocation = p.saleAllocation;
+        cfg.remainingSale = p.saleAllocation;
+        cfg.lpReserve = uint128(lpRes);
+        cfg.virtualU = uint128(vU);
+        cfg.virtualS = uint128(vS);
+        cfg.invariantL2 = vU * (uint256(p.saleAllocation) + vS);
+    }
+
+    function _storeDaoConfig(
+        uint256 launchId,
+        address[] calldata tokens,
+        DaoPostConfig calldata d
+    ) internal {
+        _daoConfigs[launchId] = DaoStoredConfig({
+            daoManager: d.daoManager,
+            recipient: d.recipient,
+            mode: d.mode,
+            absorptionBps: d.absorptionBps,
+            maxPremiumBps: d.maxPremiumBps,
+            donateSplitBps: d.donateSplitBps,
+            twapWindow: d.twapWindow,
+            stakeLpInHook: d.stakeLpInHook,
+            autoHarvest: d.autoHarvest,
+            minHarvestBps: d.minHarvestBps
+        });
+        for (uint256 i; i < tokens.length; i++) {
+            if (d.maxPerSwap[i] > d.maxPerDay[i]) revert InvalidConfig();
+            if (d.maxPerDay[i] != 0) {
+                _daoMaxSwap[launchId][tokens[i]] = d.maxPerSwap[i];
+                _daoMaxDay[launchId][tokens[i]] = d.maxPerDay[i];
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Curve & Fee Math
+    // -------------------------------------------------------------------------
+
+    function _currentBuyFeeBps(LaunchConfig storage cfg, QuoteAsset storage qa)
+        internal
+        view
+        returns (uint256)
+    {
+        uint256 base = cfg.baseFeeBps;
+        uint256 start = cfg.startFeeBps;
+        uint256 dur = cfg.feeDecayDuration;
+        uint256 feeBps = base;
+        if (start > base && dur != 0) {
+            uint256 elapsed = block.timestamp - cfg.startTime;
+            if (elapsed < dur) {
+                feeBps = base + (start - base) * (dur - elapsed) / dur;
+            }
+        }
+
+        if (cfg.maxImbalanceFeeBps != 0) {
+            uint256 fillRatio = uint256(qa.raised).fullMulDiv(WAD, qa.target);
+            uint256 u = cfg.progressU;
+            if (fillRatio > u) {
+                feeBps += uint256(cfg.maxImbalanceFeeBps).fullMulDiv(fillRatio - u, WAD);
+            }
+        }
+        return feeBps;
+    }
+
+    function _sizeBuy(uint256 maxQuoteIn, uint256 room, uint256 feeBps)
+        internal
+        pure
+        returns (uint256 grossIn, uint256 netIn, uint256 fee)
+    {
+        uint256 maxNet = maxQuoteIn.fullMulDiv(BPS - feeBps, BPS);
+        if (maxNet >= room) {
+            netIn = room;
+            grossIn = room.fullMulDivUp(BPS, BPS - feeBps);
+            if (grossIn > maxQuoteIn) grossIn = maxQuoteIn;
+            fee = grossIn - netIn;
+        } else {
+            grossIn = maxQuoteIn;
+            netIn = maxNet;
+            fee = grossIn - netIn;
+        }
+    }
+
+    function _recomputeProgress(uint256 launchId)
+        internal
+        view
+        returns (uint256 totalU, bool allFilled)
+    {
+        QuoteAsset[] storage qs = _quotes[launchId];
+        allFilled = true;
+        for (uint256 i; i < qs.length; i++) {
+            uint256 r = qs[i].raised;
+            uint256 t = qs[i].target;
+            if (r < t) allFilled = false;
+            totalU += uint256(qs[i].quoteWeightWad).fullMulDiv(r, t);
+        }
+        if (allFilled || totalU > WAD) totalU = WAD;
+    }
+
+    function _minFillRatio(uint256 launchId)
+        internal
+        view
+        returns (uint256 fMinWad, bool allFilled)
+    {
+        QuoteAsset[] storage qs = _quotes[launchId];
+        fMinWad = WAD;
+        allFilled = true;
+        for (uint256 i; i < qs.length; i++) {
+            uint256 r = qs[i].raised;
+            uint256 t = qs[i].target;
+            if (r < t) allFilled = false;
+            uint256 f = r.fullMulDiv(WAD, t);
+            if (f < fMinWad) fMinWad = f;
+        }
+    }
+
+    function _advanceCurve(LaunchConfig storage cfg, uint256 newU, bool allFilled)
+        internal
+        returns (uint256 newOut)
+    {
+        uint256 rem = cfg.remainingSale;
+        if (allFilled) {
+            cfg.progressU = WAD;
+            cfg.remainingSale = 0;
+            return rem;
+        }
+        uint256 denom = newU + cfg.virtualU;
+        uint256 nextPlusSv = (cfg.invariantL2 + denom - 1) / denom;
+        uint256 nextRem = nextPlusSv > cfg.virtualS ? nextPlusSv - cfg.virtualS : 0;
+        if (nextRem > rem) nextRem = rem;
+        cfg.progressU = newU;
+        cfg.remainingSale = uint128(nextRem);
+        return rem - nextRem;
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Graduation & Post-Hook Activation
+    // -------------------------------------------------------------------------
+
+    function _graduate(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad, bool hardCap)
+        internal
+    {
+        cfg.state = LaunchState.GRADUATED;
+
+        (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal) =
+            _prepareStartAmounts(launchId, cfg, fGrad, hardCap);
+
+        // Start IndexPool at exact target weights and exact closing curve spot price!
+        uint256 shares =
+            cfg.initialShares != 0 ? cfg.initialShares : _defaultShares(minScaledBal);
+        address pool = cfg.indexPool;
+        address[] memory poolToks = IIndexPool(pool).tokens();
+        for (uint256 i; i < poolToks.length; i++) {
+            SafeTransferLib.safeApprove(poolToks[i], pool, amounts[i]);
+        }
+        IIndexPool(pool).start(amounts, shares, block.timestamp);
+        uint256 idxBal = SafeTransferLib.balanceOf(pool, address(this));
+
+        // Handle any unused NEW tokens on soft-cap graduation (burn to DEAD or return to creator).
+        uint256 unusedNew = (uint256(cfg.lpReserve) + cfg.remainingSale) - lpNew;
+        cfg.remainingSale = 0;
+        if (unusedNew != 0) {
+            SafeTransferLib.safeTransfer(
+                cfg.newToken, cfg.burnUnsold ? DEAD : cfg.creator, unusedNew
+            );
+        }
+
+        // Activate post-launch hook & route remaining raised quote split + buy fees.
+        _activatePostHookAndRouteExtras(launchId, cfg, amounts, idxBal);
+
+        emit Graduated(launchId, pool, fGrad, lpNew, idxBal);
+    }
+
+    function _prepareStartAmounts(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        uint256 fGrad,
+        bool hardCap
+    ) internal view returns (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal) {
+        amounts = new uint256[](cfg.tokenCount);
+        minScaledBal = type(uint256).max;
+
+        QuoteAsset[] storage qs = _quotes[launchId];
+        for (uint256 i; i < qs.length; i++) {
+            uint256 matched =
+                hardCap ? qs[i].target : uint256(qs[i].target).fullMulDiv(fGrad, WAD);
+            if (matched > qs[i].raised) matched = qs[i].raised;
+            uint256 lpQuote = matched.fullMulDiv(cfg.lpQuoteBps, BPS);
+            amounts[qs[i].poolIndex] = lpQuote;
+            uint256 scaled = lpQuote * (10 ** (18 - IERC20Decimals(qs[i].token).decimals()));
+            if (scaled < minScaledBal) minScaledBal = scaled;
+        }
+
+        uint256 availNew = uint256(cfg.lpReserve) + cfg.remainingSale;
+        if (hardCap) {
+            lpNew = cfg.lpReserve;
+        } else {
+            uint256 lambdaWad = fGrad.fullMulDiv(cfg.lpQuoteBps, BPS);
+            uint256 idealNew = lambdaWad.fullMulDiv(cfg.newWeight, WAD - cfg.newWeight)
+                .fullMulDiv(
+                    uint256(cfg.remainingSale) + cfg.virtualS, cfg.progressU + cfg.virtualU
+                );
+            lpNew = idealNew < availNew ? idealNew : availNew;
+        }
+        amounts[cfg.newIndex] = lpNew;
+        uint256 scaledNew = lpNew * (10 ** (18 - IERC20Decimals(cfg.newToken).decimals()));
+        if (scaledNew < minScaledBal) minScaledBal = scaledNew;
+    }
+
+    function _activatePostHookAndRouteExtras(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        uint256[] memory startAmounts,
+        uint256 idxBal
+    ) internal {
+        if (cfg.postHookMode == PostHookMode.DAO_TREASURY) {
+            _activateDaoTreasuryHook(launchId, cfg, startAmounts, idxBal);
+            return;
+        }
+
+        _routeNonDaoExtras(launchId, cfg, startAmounts);
+
+        if (cfg.postHookMode == PostHookMode.CUSTOM_CALLBACK) {
+            if (cfg.lpUnlockTime == 0) {
+                SafeTransferLib.safeTransfer(cfg.indexPool, cfg.lpRecipient, idxBal);
+            } else {
+                lockedLp[launchId] = idxBal;
+            }
+            IPostLaunchInitializer(cfg.postHook)
+                .onLaunchGraduated(cfg.indexPool, idxBal, _customInitData[launchId]);
+            return;
+        }
+
+        // PostHookMode.NONE
+        if (cfg.lpUnlockTime == 0) {
+            SafeTransferLib.safeTransfer(cfg.indexPool, cfg.lpRecipient, idxBal);
+        } else {
+            lockedLp[launchId] = idxBal;
+        }
+    }
+
+    function _activateDaoTreasuryHook(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        uint256[] memory startAmounts,
+        uint256 idxBal
+    ) internal {
+        DaoTreasuryHook daoHook = DaoTreasuryHook(cfg.postHook);
+        DaoStoredConfig storage d = _daoConfigs[launchId];
+        address pool = cfg.indexPool;
+
+        daoHook.configurePool(
+            pool,
+            DaoTreasuryHook.ConfigParams({
+                manager: address(this),
+                daoToken: cfg.newToken,
+                recipient: d.recipient,
+                mode: d.mode,
+                absorptionBps: d.absorptionBps,
+                maxPremiumBps: d.maxPremiumBps,
+                donateSplitBps: d.donateSplitBps,
+                twapWindow: d.twapWindow
+            })
+        );
+
+        _fundDaoHookExtras(launchId, cfg, daoHook, startAmounts);
+
+        if (d.stakeLpInHook) {
+            SafeTransferLib.safeApprove(pool, address(daoHook), idxBal);
+            daoHook.stakeShares(pool, idxBal);
+            if (cfg.lpUnlockTime == PERMANENT_LOCK) {
+                daoHook.lockSharesPermanently(pool);
+            } else if (cfg.lpUnlockTime > block.timestamp) {
+                daoHook.lockShares(pool, cfg.lpUnlockTime);
+            }
+            if (d.autoHarvest) daoHook.setAutoHarvest(pool, true, d.minHarvestBps);
+        } else if (cfg.lpUnlockTime == 0) {
+            SafeTransferLib.safeTransfer(pool, cfg.lpRecipient, idxBal);
+        } else {
+            lockedLp[launchId] = idxBal;
+        }
+
+        daoHook.nominateManager(pool, d.daoManager);
+    }
+
+    function _fundDaoHookExtras(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        DaoTreasuryHook daoHook,
+        uint256[] memory startAmounts
+    ) internal {
+        QuoteAsset[] storage qs = _quotes[launchId];
+        address pool = cfg.indexPool;
+        uint256 nonLpBps = uint256(cfg.bufferQuoteBps) + cfg.treasuryQuoteBps;
+
+        for (uint256 i; i < qs.length; i++) {
+            address tok = qs[i].token;
+            uint128 maxDay = _daoMaxDay[launchId][tok];
+            if (maxDay != 0) {
+                daoHook.setTokenBudget(pool, tok, _daoMaxSwap[launchId][tok], maxDay);
+            }
+
+            // Split non-LP raised quote tokens between DaoTreasuryHook buffer and treasuryRecipient.
+            uint256 rest = uint256(qs[i].raised) - startAmounts[qs[i].poolIndex];
+            uint256 toBuf;
+            uint256 toTreas;
+            if (rest != 0) {
+                toBuf = nonLpBps == 0 ? rest : rest.fullMulDiv(cfg.bufferQuoteBps, nonLpBps);
+                toTreas = rest - toBuf;
+            }
+
+            // Settle buy fees: protocol cut -> protocol, remainder -> DaoTreasuryHook buffer!
+            uint256 fees = qs[i].accruedFees;
+            if (fees != 0) {
+                qs[i].accruedFees = 0;
+                uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
+                if (protoCut != 0) SafeTransferLib.safeTransfer(tok, protocol, protoCut);
+                toBuf += fees - protoCut;
+            }
+
+            if (toBuf != 0) {
+                SafeTransferLib.safeApprove(tok, address(daoHook), toBuf);
+                daoHook.fund(pool, tok, toBuf);
+            }
+            if (toTreas != 0) {
+                SafeTransferLib.safeTransfer(tok, cfg.treasuryRecipient, toTreas);
+            }
+        }
+    }
+
+    function _routeNonDaoExtras(
+        uint256 launchId,
+        LaunchConfig storage cfg,
+        uint256[] memory startAmounts
+    ) internal {
+        QuoteAsset[] storage qs = _quotes[launchId];
+        for (uint256 i; i < qs.length; i++) {
+            address tok = qs[i].token;
+            uint256 toTreas = uint256(qs[i].raised) - startAmounts[qs[i].poolIndex];
+            uint256 fees = qs[i].accruedFees;
+            if (fees != 0) {
+                qs[i].accruedFees = 0;
+                uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
+                if (protoCut != 0) SafeTransferLib.safeTransfer(tok, protocol, protoCut);
+                toTreas += fees - protoCut;
+            }
+            if (toTreas != 0) {
+                SafeTransferLib.safeTransfer(tok, cfg.treasuryRecipient, toTreas);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+
+    function _loadLaunch(uint256 launchId) internal view returns (LaunchConfig storage cfg) {
+        if (launchId >= launchCount) revert UnknownLaunch();
+        cfg = _launches[launchId];
+    }
+
+    function _pullExact(address token, address from, uint256 amount) internal {
+        uint256 before = SafeTransferLib.balanceOf(token, address(this));
+        SafeTransferLib.safeTransferFrom(token, from, address(this), amount);
+        if (SafeTransferLib.balanceOf(token, address(this)) != before + amount) {
+            revert TransferMismatch();
+        }
+    }
+
+    function _minPoolStartRaw(address token) internal view returns (uint256) {
+        uint256 scale = 10 ** (18 - IERC20Decimals(token).decimals());
+        uint256 minRaw = MIN_BALANCE_WAD / scale;
+        if (minRaw == 0) minRaw = 1;
+        return 1000 * minRaw;
+    }
+
+    function _defaultShares(uint256 minScaledBal) internal pure returns (uint256) {
+        if (minScaledBal < MIN_START_SHARES) return MIN_START_SHARES;
+        if (minScaledBal > type(uint128).max) return type(uint128).max;
+        return minScaledBal;
+    }
+}
