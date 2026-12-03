@@ -43,6 +43,20 @@ contract MockV4PostLaunchHook is IV4PostLaunchInitializer {
     }
 }
 
+/// @notice Reverting contract used to prove pull-based launchpad fees cannot DoS graduation.
+contract RevertingEthReceiver {
+    function claimFrom(V4FairLaunch launcher, uint256 launchId, address to)
+        external
+        returns (uint256)
+    {
+        return launcher.claimLaunchpadFees(launchId, to);
+    }
+
+    receive() external payable {
+        revert("no eth");
+    }
+}
+
 contract V4FairLaunchTest is Test {
     using FixedPointMathLib for uint256;
 
@@ -69,6 +83,8 @@ contract V4FairLaunchTest is Test {
     address internal creator = makeAddr("creator");
     address internal daoManager = makeAddr("daoManager");
     address internal treasury = makeAddr("treasury");
+    address internal launchpad = makeAddr("launchpad");
+    address internal launchpadVault = makeAddr("launchpadVault");
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal keeper = makeAddr("keeper");
@@ -182,6 +198,7 @@ contract V4FairLaunchTest is Test {
             lpUnlockTime: v4Launcher.PERMANENT_LOCK(),
             lpOwner: daoManager,
             treasuryRecipient: treasury,
+            launchpadRecipient: address(0),
             linkedDaoHook: address(daoHook),
             linkedIndexPool: address(indexPool),
             lpQuoteBps: 8000, // 80% into permanent v4 LP
@@ -192,6 +209,7 @@ contract V4FairLaunchTest is Test {
             feeDecayDuration: 0,
             startFeeBps: 100, // 1% buy fee
             baseFeeBps: 100,
+            launchpadFeeBps: 0,
             walletCapDuration: 0,
             maxBuyPerWallet: 0,
             quoteTarget: 100 ether,
@@ -489,21 +507,129 @@ contract V4FairLaunchTest is Test {
         assertEq(v4Launcher.currentFeeBps(id), 50);
     }
 
+    function testV4LaunchpadAdditiveFeePullClaimAndRevertingRecipientSafety() public {
+        RevertingEthReceiver revLaunchpad = new RevertingEthReceiver();
+
+        V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
+
+        // Validation checks.
+        p.launchpadFeeBps = 501;
+        p.launchpadRecipient = address(revLaunchpad);
+        vm.prank(creator);
+        vm.expectRevert(V4FairLaunch.InvalidConfig.selector);
+        v4Launcher.createLaunch(p);
+
+        p.launchpadFeeBps = 150;
+        p.launchpadRecipient = address(0);
+        vm.prank(creator);
+        vm.expectRevert(V4FairLaunch.ZeroAddress.selector);
+        v4Launcher.createLaunch(p);
+
+        // Valid launch: 1% launch fee + 1.5% launchpad fee = 2.5% total, recipient reverts on ETH!
+        p.launchpadRecipient = address(revLaunchpad);
+        p.launchpadFeeBps = 150;
+        p.startFeeBps = 100;
+        p.baseFeeBps = 100;
+
+        newTok.mint(creator, 280_000e18);
+        vm.startPrank(creator);
+        newTok.approve(address(v4Launcher), 280_000e18);
+        uint256 id = v4Launcher.createLaunch(p);
+        vm.stopPrank();
+
+        assertEq(v4Launcher.currentFeeBps(id), 250, "1% launch + 1.5% launchpad");
+
+        // Alice buys with 40 ETH -> 39 ETH net, 0.4 ETH launch fee, 0.6 ETH launchpad fee.
+        vm.prank(alice);
+        v4Launcher.buy{ value: 40 ether }(id, 40 ether, 1, alice, block.timestamp);
+        assertEq(v4Launcher.contributed(id, alice), 39 ether);
+        assertEq(v4Launcher.launchOf(id).launchpadFees, 0.6 ether);
+
+        // Non-launchpad cannot claim.
+        vm.prank(alice);
+        vm.expectRevert(V4FairLaunch.NotLaunchpad.selector);
+        v4Launcher.claimLaunchpadFees(id, alice);
+
+        // Launchpad pulls mid-launch to `launchpadVault` (works even though receiver rejects ETH!).
+        uint256 claimed1 = revLaunchpad.claimFrom(v4Launcher, id, launchpadVault);
+        assertEq(claimed1, 0.6 ether);
+        assertEq(launchpadVault.balance, 0.6 ether);
+
+        // Bob completes graduation — reverting launchpad contract does NOT DoS graduation!
+        vm.prank(bob);
+        v4Launcher.buy{ value: 70 ether }(id, 70 ether, 1, bob, block.timestamp);
+        assertEq(
+            uint256(v4Launcher.launchOf(id).state), uint256(V4FairLaunch.LaunchState.GRADUATED)
+        );
+
+        // Claim remaining launchpad fees after graduation -> 0 ETH stranded in launcher!
+        uint256 claimed2 = revLaunchpad.claimFrom(v4Launcher, id, launchpadVault);
+        assertGt(claimed2, 0);
+        assertApproxEqRel(claimed1 + claimed2, uint256(100 ether) * 150 / 9750, 0.0001e18);
+        assertEq(address(v4Launcher).balance, 0, "zero ETH stranded after launchpad claim");
+
+        // Double claim reverts.
+        vm.expectRevert(V4FairLaunch.NothingToClaim.selector);
+        revLaunchpad.claimFrom(v4Launcher, id, launchpadVault);
+    }
+
+    function testV4Erc20LaunchpadOnlyFeeZeroProtocolCut() public {
+        V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
+        p.quoteToken = address(usdc);
+        p.v4Hooks = address(0);
+        p.callHookInit = false;
+        p.linkedDaoHook = address(0);
+        p.linkedIndexPool = address(0);
+        p.lpQuoteBps = 10_000;
+        p.bufferQuoteBps = 0;
+        p.treasuryQuoteBps = 0;
+        p.startFeeBps = 0;
+        p.baseFeeBps = 0;
+        p.launchpadRecipient = launchpad;
+        p.launchpadFeeBps = 200; // 2% launchpad-only fee
+        p.quoteTarget = 98_000e6;
+        p.saleAllocation = 200_000e18;
+        p.priceMultipleWad = 4e18;
+
+        newTok.mint(creator, 300_000e18);
+        vm.startPrank(creator);
+        newTok.approve(address(v4Launcher), 300_000e18);
+        uint256 id = v4Launcher.createLaunch(p);
+        vm.stopPrank();
+
+        // Alice sends 100,000 USDC -> exact 98,000 USDC net (hits cap) + 2,000 USDC launchpad fee.
+        vm.prank(alice);
+        (uint256 grossIn,) = v4Launcher.buy(id, 100_000e6, 1, alice, block.timestamp);
+        assertEq(grossIn, 100_000e6);
+        assertEq(usdc.balanceOf(protocol), 0, "zero SZR protocol cut on launchpad-only fee");
+        assertLe(usdc.balanceOf(treasury), 2, "at most 1-2 wei v4 LP rounding dust");
+
+        vm.prank(launchpad);
+        uint256 claimed = v4Launcher.claimLaunchpadFees(id, launchpadVault);
+        assertEq(claimed, 2_000e6);
+        assertEq(usdc.balanceOf(launchpadVault), 2_000e6);
+        assertEq(usdc.balanceOf(address(v4Launcher)), 0);
+    }
+
     function testFuzzNativeEthV4BuyAndExactRefundSolvency(
         uint256 aEth,
         uint256 bEth,
         uint16 lpBps,
+        uint16 launchpadFeeBps,
         uint256 multWad
     ) public {
         aEth = bound(aEth, 0.1 ether, 40 ether);
         bEth = bound(bEth, 0.1 ether, 40 ether);
         lpBps = uint16(bound(lpBps, 5000, 10_000));
+        launchpadFeeBps = uint16(bound(launchpadFeeBps, 0, 500));
         multWad = bound(multWad, 1.25e18, 25e18);
 
         V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
         p.lpQuoteBps = lpBps;
         p.bufferQuoteBps = 10_000 - lpBps;
         p.treasuryQuoteBps = 0;
+        p.launchpadRecipient = launchpadFeeBps == 0 ? address(0) : launchpad;
+        p.launchpadFeeBps = launchpadFeeBps;
         p.priceMultipleWad = multWad;
 
         newTok.mint(creator, 500_000e18);
@@ -527,6 +653,10 @@ contract V4FairLaunchTest is Test {
         v4Launcher.refund(id);
         vm.prank(bob);
         v4Launcher.refund(id);
+        if (launchpadFeeBps != 0) {
+            vm.prank(launchpad);
+            v4Launcher.claimLaunchpadFees(id, launchpadVault);
+        }
 
         assertEq(address(v4Launcher).balance, 0, "exact ETH solvency");
         assertEq(newTok.balanceOf(address(v4Launcher)), 0, "exact NEW solvency");

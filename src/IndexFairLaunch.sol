@@ -54,6 +54,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint64 lpUnlockTime;
         address lpRecipient;
         address treasuryRecipient;
+        address launchpadRecipient;
         uint16 lpQuoteBps;
         uint16 bufferQuoteBps;
         uint16 treasuryQuoteBps;
@@ -63,6 +64,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint16 startFeeBps;
         uint16 baseFeeBps;
         uint16 maxImbalanceFeeBps;
+        uint16 launchpadFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 saleAllocation;
@@ -101,6 +103,8 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint64 lpUnlockTime;
         address lpRecipient;
         address treasuryRecipient;
+        address launchpadRecipient;
+        uint16 launchpadFeeBps;
         uint16 lpQuoteBps;
         uint16 bufferQuoteBps;
         uint16 treasuryQuoteBps;
@@ -129,6 +133,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint128 target;
         uint128 raised;
         uint128 accruedFees;
+        uint128 launchpadFees;
     }
 
     struct DaoStoredConfig {
@@ -155,6 +160,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
     uint256 public constant MAX_START_FEE_BPS = 5000;
     uint256 public constant MAX_BASE_FEE_BPS = 500;
     uint256 public constant MAX_IMBALANCE_FEE_BPS = 500;
+    uint256 public constant MAX_LAUNCHPAD_FEE_BPS = 500;
     /// Protocol cut on launch buy fees, matching `IndexPool.PROTOCOL_CUT_BPS`.
     uint256 public constant PROTOCOL_FEE_BPS = 1500;
     uint256 public constant MIN_START_SHARES = 1e12;
@@ -196,6 +202,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
     error TransferMismatch();
     error NothingToClaim();
     error NotRecipient();
+    error NotLaunchpad();
     error LpLocked();
     error InsufficientBalance();
 
@@ -215,6 +222,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint256 grossIn,
         uint256 netIn,
         uint256 fee,
+        uint256 launchpadFee,
         uint256 newOut,
         uint256 progressU
     );
@@ -229,6 +237,9 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
     event LaunchExpired(uint256 indexed launchId, uint256 newReturnedToCreator);
     event Refunded(uint256 indexed launchId, address indexed buyer);
     event LpWithdrawn(uint256 indexed launchId, address indexed to, uint256 shares);
+    event LaunchpadFeesClaimed(
+        uint256 indexed launchId, address indexed to, address indexed quoteToken, uint256 amount
+    );
 
     constructor(IIndexPoolFactory factory_) {
         if (address(factory_) == address(0)) revert ZeroAddress();
@@ -277,6 +288,8 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         cfg.lpUnlockTime = params.lpUnlockTime;
         cfg.lpRecipient = params.lpRecipient;
         cfg.treasuryRecipient = params.treasuryRecipient;
+        cfg.launchpadRecipient = params.launchpadRecipient;
+        cfg.launchpadFeeBps = params.launchpadFeeBps;
         cfg.lpQuoteBps = params.lpQuoteBps;
         cfg.bufferQuoteBps = params.bufferQuoteBps;
         cfg.treasuryQuoteBps = params.treasuryQuoteBps;
@@ -339,14 +352,14 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint8 slot = _quoteSlot[launchId][quoteToken];
         if (slot == 0) revert UnknownToken();
 
-        (uint256 netIn, uint256 fee) =
+        (uint256 netIn, uint256 fee, uint256 lpFee) =
             _fillQuoteBuy(launchId, cfg, slot - 1, quoteToken, maxQuoteIn, beneficiary);
-        grossIn = netIn + fee;
+        grossIn = netIn + fee + lpFee;
 
         bool allFilled;
         (newOut, allFilled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
         emit Bought(
-            launchId, beneficiary, quoteToken, grossIn, netIn, fee, newOut, cfg.progressU
+            launchId, beneficiary, quoteToken, grossIn, netIn, fee, lpFee, newOut, cfg.progressU
         );
 
         if (allFilled) _graduate(launchId, cfg, WAD, true);
@@ -359,18 +372,20 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         address quoteToken,
         uint256 maxQuoteIn,
         address beneficiary
-    ) internal returns (uint256 netIn, uint256 fee) {
+    ) internal returns (uint256 netIn, uint256 fee, uint256 lpFee) {
         QuoteAsset storage qa = _quotes[launchId][idx];
         uint256 room = uint256(qa.target) - uint256(qa.raised);
         if (room == 0) revert QuoteCapReached();
 
         uint256 grossIn;
-        (grossIn, netIn, fee) = _sizeBuy(maxQuoteIn, room, _currentBuyFeeBps(cfg, qa));
+        (grossIn, netIn, fee, lpFee) =
+            _sizeBuy(maxQuoteIn, room, _currentLaunchFeeBps(cfg, qa), cfg.launchpadFeeBps);
         if (netIn == 0) revert ZeroAmount();
 
         _pullExact(quoteToken, msg.sender, grossIn);
         qa.raised += uint128(netIn);
         qa.accruedFees += uint128(fee);
+        qa.launchpadFees += uint128(lpFee);
         contributed[launchId][beneficiary][quoteToken] += netIn;
     }
 
@@ -504,6 +519,28 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         emit LpWithdrawn(launchId, to, shares);
     }
 
+    /// @notice Claims all accrued launchpad buy fees across all quote tokens for `launchId`.
+    /// Callable anytime (active, graduated, or expired) exclusively by `cfg.launchpadRecipient`.
+    function claimLaunchpadFees(uint256 launchId, address to) external nonReentrant {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.launchpadRecipient == address(0) || msg.sender != cfg.launchpadRecipient) {
+            revert NotLaunchpad();
+        }
+        if (to == address(0) || to == address(this)) revert ZeroAddress();
+
+        QuoteAsset[] storage qs = _quotes[launchId];
+        bool any;
+        for (uint256 i; i < qs.length; i++) {
+            uint256 amt = qs[i].launchpadFees;
+            if (amt == 0) continue;
+            any = true;
+            qs[i].launchpadFees = 0;
+            SafeTransferLib.safeTransfer(qs[i].token, to, amt);
+            emit LaunchpadFeesClaimed(launchId, to, qs[i].token, amt);
+        }
+        if (!any) revert NothingToClaim();
+    }
+
     // -------------------------------------------------------------------------
     // Views
     // -------------------------------------------------------------------------
@@ -524,7 +561,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         LaunchConfig storage cfg = _loadLaunch(launchId);
         uint8 slot = _quoteSlot[launchId][quoteToken];
         if (slot == 0) revert UnknownToken();
-        return _currentBuyFeeBps(cfg, _quotes[launchId][slot - 1]);
+        return _currentLaunchFeeBps(cfg, _quotes[launchId][slot - 1]) + cfg.launchpadFeeBps;
     }
 
     /// @notice Current normalized spot price on the 1-sided curve (WAD normalized quote per raw
@@ -554,6 +591,11 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         if (p.treasuryRecipient == address(0) || p.treasuryRecipient == address(this)) {
             revert ZeroAddress();
         }
+        if (p.launchpadFeeBps > MAX_LAUNCHPAD_FEE_BPS) revert InvalidConfig();
+        if (
+            p.launchpadRecipient == address(this)
+                || (p.launchpadFeeBps != 0 && p.launchpadRecipient == address(0))
+        ) revert ZeroAddress();
         if (
             p.lpUnlockTime != 0 && p.lpUnlockTime != PERMANENT_LOCK
                 && p.lpUnlockTime <= block.timestamp
@@ -646,7 +688,8 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
                     quoteWeightWad: uint64(p.weights[i].fullMulDiv(WAD, quoteWeightTotal)),
                     target: target,
                     raised: 0,
-                    accruedFees: 0
+                    accruedFees: 0,
+                    launchpadFees: 0
                 })
             );
             _quoteSlot[launchId][tok] = uint8(_quotes[launchId].length);
@@ -705,7 +748,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
     // Internal Curve & Fee Math
     // -------------------------------------------------------------------------
 
-    function _currentBuyFeeBps(LaunchConfig storage cfg, QuoteAsset storage qa)
+    function _currentLaunchFeeBps(LaunchConfig storage cfg, QuoteAsset storage qa)
         internal
         view
         returns (uint256)
@@ -731,21 +774,32 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         return feeBps;
     }
 
-    function _sizeBuy(uint256 maxQuoteIn, uint256 room, uint256 feeBps)
-        internal
-        pure
-        returns (uint256 grossIn, uint256 netIn, uint256 fee)
-    {
-        uint256 maxNet = maxQuoteIn.fullMulDiv(BPS - feeBps, BPS);
+    function _sizeBuy(
+        uint256 maxQuoteIn,
+        uint256 room,
+        uint256 launchFeeBps,
+        uint256 launchpadFeeBps
+    ) internal pure returns (uint256 grossIn, uint256 netIn, uint256 fee, uint256 lpFee) {
+        uint256 totalFeeBps = launchFeeBps + launchpadFeeBps;
+        uint256 maxNet = maxQuoteIn.fullMulDiv(BPS - totalFeeBps, BPS);
+        uint256 totalFee;
         if (maxNet >= room) {
             netIn = room;
-            grossIn = room.fullMulDivUp(BPS, BPS - feeBps);
+            grossIn = room.fullMulDivUp(BPS, BPS - totalFeeBps);
             if (grossIn > maxQuoteIn) grossIn = maxQuoteIn;
-            fee = grossIn - netIn;
+            totalFee = grossIn - netIn;
         } else {
             grossIn = maxQuoteIn;
             netIn = maxNet;
-            fee = grossIn - netIn;
+            totalFee = grossIn - netIn;
+        }
+        if (totalFee == 0 || launchpadFeeBps == 0) {
+            fee = totalFee;
+        } else if (launchFeeBps == 0) {
+            lpFee = totalFee;
+        } else {
+            lpFee = totalFee.fullMulDiv(launchpadFeeBps, totalFeeBps);
+            fee = totalFee - lpFee;
         }
     }
 

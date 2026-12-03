@@ -54,6 +54,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint64 lpUnlockTime;
         address lpOwner;
         address treasuryRecipient;
+        address launchpadRecipient;
         /// Optional `DaoTreasuryHook` + `IndexPool` to pipe launch buffer & ongoing v4 swap fees into.
         address linkedDaoHook;
         address linkedIndexPool;
@@ -65,6 +66,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint32 feeDecayDuration;
         uint16 startFeeBps;
         uint16 baseFeeBps;
+        uint16 launchpadFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 quoteTarget;
@@ -86,6 +88,8 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint64 lpUnlockTime;
         address lpOwner;
         address treasuryRecipient;
+        address launchpadRecipient;
+        uint16 launchpadFeeBps;
         address linkedDaoHook;
         address linkedIndexPool;
         uint16 lpQuoteBps;
@@ -101,6 +105,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint128 quoteTarget;
         uint128 raised;
         uint128 accruedFees;
+        uint128 launchpadFees;
         uint128 saleAllocation;
         uint128 lpReserve;
         uint128 remainingSale;
@@ -140,6 +145,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
     uint256 public constant MIN_LP_QUOTE_BPS = 5000;
     uint256 public constant MAX_START_FEE_BPS = 5000;
     uint256 public constant MAX_BASE_FEE_BPS = 500;
+    uint256 public constant MAX_LAUNCHPAD_FEE_BPS = 500;
     uint256 public constant PROTOCOL_FEE_BPS = 1500;
 
     uint8 internal constant ACTION_GRADUATE_ADD = 1;
@@ -170,6 +176,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
     error InvalidDelta();
     error NotPoolManager();
     error NotLpOwner();
+    error NotLaunchpad();
     error UnexpectedCallback();
     error UnexpectedEther();
     error InsufficientEth();
@@ -203,6 +210,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint256 grossIn,
         uint256 netIn,
         uint256 fee,
+        uint256 launchpadFee,
         uint256 newOut,
         uint256 progressU
     );
@@ -222,6 +230,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint256 indexed launchId, uint128 liquidityDelta, uint256 amount0, uint256 amount1
     );
     event LpLockedUntil(uint256 indexed launchId, uint64 unlockTime);
+    event LaunchpadFeesClaimed(uint256 indexed launchId, address indexed to, uint256 amount);
 
     constructor(IV4PoolManager poolManager_, IWETH weth_, address protocol_) {
         if (address(poolManager_) == address(0) || protocol_ == address(0)) {
@@ -278,6 +287,8 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         cfg.lpUnlockTime = p.lpUnlockTime;
         cfg.lpOwner = p.lpOwner;
         cfg.treasuryRecipient = p.treasuryRecipient;
+        cfg.launchpadRecipient = p.launchpadRecipient;
+        cfg.launchpadFeeBps = p.launchpadFeeBps;
         cfg.linkedDaoHook = p.linkedDaoHook;
         cfg.linkedIndexPool = p.linkedIndexPool;
         cfg.lpQuoteBps = p.lpQuoteBps;
@@ -330,25 +341,37 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
         if (block.timestamp > cfg.deadline) revert Expired();
 
+        (uint256 netIn, uint256 fee, uint256 lpFee) =
+            _fillQuoteBuy(launchId, cfg, maxQuoteIn, beneficiary);
+        grossIn = netIn + fee + lpFee;
+
+        bool filled;
+        (newOut, filled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
+        emit Bought(launchId, beneficiary, grossIn, netIn, fee, lpFee, newOut, cfg.progressU);
+
+        if (filled) _graduate(launchId, cfg, true);
+    }
+
+    function _fillQuoteBuy(
+        uint256 launchId,
+        V4LaunchConfig storage cfg,
+        uint256 maxQuoteIn,
+        address beneficiary
+    ) internal returns (uint256 netIn, uint256 fee, uint256 lpFee) {
         uint256 room = uint256(cfg.quoteTarget) - uint256(cfg.raised);
         if (room == 0) revert CapReached();
 
-        uint256 netIn;
-        uint256 fee;
-        (grossIn, netIn, fee) = _sizeBuy(maxQuoteIn, room, _currentFeeBps(cfg));
+        uint256 grossIn;
+        (grossIn, netIn, fee, lpFee) =
+            _sizeBuy(maxQuoteIn, room, _currentLaunchFeeBps(cfg), cfg.launchpadFeeBps);
         if (netIn == 0) revert ZeroAmount();
 
         _collectQuotePayment(cfg.quoteToken, grossIn);
 
         cfg.raised += uint128(netIn);
         cfg.accruedFees += uint128(fee);
+        cfg.launchpadFees += uint128(lpFee);
         contributed[launchId][beneficiary] += netIn;
-
-        bool filled;
-        (newOut, filled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
-        emit Bought(launchId, beneficiary, grossIn, netIn, fee, newOut, cfg.progressU);
-
-        if (filled) _graduate(launchId, cfg, true);
     }
 
     function _recordBuy(
@@ -527,6 +550,25 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         if (fees0 != 0 || fees1 != 0) emit V4FeesCollected(launchId, fees0, fees1);
     }
 
+    /// @notice Claims all accrued launchpad buy fees for `launchId` (ERC-20 or native ETH).
+    /// Callable anytime (active, graduated, or expired) exclusively by `cfg.launchpadRecipient`.
+    function claimLaunchpadFees(uint256 launchId, address to)
+        external
+        nonReentrant
+        returns (uint256 amount)
+    {
+        V4LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.launchpadRecipient == address(0) || msg.sender != cfg.launchpadRecipient) {
+            revert NotLaunchpad();
+        }
+        if (to == address(0) || to == address(this)) revert ZeroAddress();
+        amount = cfg.launchpadFees;
+        if (amount == 0) revert NothingToClaim();
+        cfg.launchpadFees = 0;
+        _sendAsset(cfg.quoteToken, to, amount);
+        emit LaunchpadFeesClaimed(launchId, to, amount);
+    }
+
     // -------------------------------------------------------------------------
     // Views
     // -------------------------------------------------------------------------
@@ -536,7 +578,8 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
     }
 
     function currentFeeBps(uint256 launchId) external view returns (uint256) {
-        return _currentFeeBps(_loadLaunch(launchId));
+        V4LaunchConfig storage cfg = _loadLaunch(launchId);
+        return _currentLaunchFeeBps(cfg) + cfg.launchpadFeeBps;
     }
 
     // -------------------------------------------------------------------------
@@ -814,6 +857,11 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         if (p.treasuryRecipient == address(0) || p.treasuryRecipient == address(this)) {
             revert ZeroAddress();
         }
+        if (p.launchpadFeeBps > MAX_LAUNCHPAD_FEE_BPS) revert InvalidConfig();
+        if (
+            p.launchpadRecipient == address(this)
+                || (p.launchpadFeeBps != 0 && p.launchpadRecipient == address(0))
+        ) revert ZeroAddress();
         if (
             p.lpUnlockTime != 0 && p.lpUnlockTime != PERMANENT_LOCK
                 && p.lpUnlockTime <= block.timestamp
@@ -884,7 +932,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         cfg.invariantL2 = vU * (uint256(saleAllocation) + vS);
     }
 
-    function _currentFeeBps(V4LaunchConfig storage cfg) internal view returns (uint256) {
+    function _currentLaunchFeeBps(V4LaunchConfig storage cfg) internal view returns (uint256) {
         uint256 base = cfg.baseFeeBps;
         uint256 start = cfg.startFeeBps;
         uint256 dur = cfg.feeDecayDuration;
@@ -894,21 +942,32 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         return base + (start - base) * (dur - elapsed) / dur;
     }
 
-    function _sizeBuy(uint256 maxQuoteIn, uint256 room, uint256 feeBps)
-        internal
-        pure
-        returns (uint256 grossIn, uint256 netIn, uint256 fee)
-    {
-        uint256 maxNet = maxQuoteIn.fullMulDiv(BPS - feeBps, BPS);
+    function _sizeBuy(
+        uint256 maxQuoteIn,
+        uint256 room,
+        uint256 launchFeeBps,
+        uint256 launchpadFeeBps
+    ) internal pure returns (uint256 grossIn, uint256 netIn, uint256 fee, uint256 lpFee) {
+        uint256 totalFeeBps = launchFeeBps + launchpadFeeBps;
+        uint256 maxNet = maxQuoteIn.fullMulDiv(BPS - totalFeeBps, BPS);
+        uint256 totalFee;
         if (maxNet >= room) {
             netIn = room;
-            grossIn = room.fullMulDivUp(BPS, BPS - feeBps);
+            grossIn = room.fullMulDivUp(BPS, BPS - totalFeeBps);
             if (grossIn > maxQuoteIn) grossIn = maxQuoteIn;
-            fee = grossIn - netIn;
+            totalFee = grossIn - netIn;
         } else {
             grossIn = maxQuoteIn;
             netIn = maxNet;
-            fee = grossIn - netIn;
+            totalFee = grossIn - netIn;
+        }
+        if (totalFee == 0 || launchpadFeeBps == 0) {
+            fee = totalFee;
+        } else if (launchFeeBps == 0) {
+            lpFee = totalFee;
+        } else {
+            lpFee = totalFee.fullMulDiv(launchpadFeeBps, totalFeeBps);
+            fee = totalFee - lpFee;
         }
     }
 

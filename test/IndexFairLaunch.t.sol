@@ -54,6 +54,8 @@ contract IndexFairLaunchTest is Test {
     address internal creator = makeAddr("creator");
     address internal daoManager = makeAddr("daoManager");
     address internal treasury = makeAddr("treasury");
+    address internal launchpad = makeAddr("launchpad");
+    address internal launchpadVault = makeAddr("launchpadVault");
     address internal alice = makeAddr("alice");
     address internal bob = makeAddr("bob");
     address internal charlie = makeAddr("charlie");
@@ -177,6 +179,7 @@ contract IndexFairLaunchTest is Test {
             lpUnlockTime: launcher.PERMANENT_LOCK(),
             lpRecipient: daoManager,
             treasuryRecipient: treasury,
+            launchpadRecipient: address(0),
             lpQuoteBps: 10_000,
             bufferQuoteBps: 0,
             treasuryQuoteBps: 0,
@@ -186,6 +189,7 @@ contract IndexFairLaunchTest is Test {
             startFeeBps: 100, // 1% buy fee
             baseFeeBps: 100,
             maxImbalanceFeeBps: 0,
+            launchpadFeeBps: 0,
             walletCapDuration: 0,
             maxBuyPerWallet: 0,
             saleAllocation: 600_000e18,
@@ -581,36 +585,185 @@ contract IndexFairLaunchTest is Test {
         assertEq(launcher.lockedLp(id), 0);
     }
 
+    function testLaunchpadAdditiveFeeValidationActiveClaimAndZeroProtocolCut() public {
+        (address[] memory tokens, uint256[] memory weights, uint128[] memory targets) =
+            _sortedBasket(100e18, 200_000e6, 4e8);
+        IndexFairLaunch.LaunchParams memory params = _baseLaunchParams(tokens, weights, targets);
+        IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
+
+        // Validation: fee > 5% reverts; non-zero fee with zero recipient reverts; self recipient reverts.
+        params.launchpadFeeBps = 501;
+        params.launchpadRecipient = launchpad;
+        vm.prank(creator);
+        vm.expectRevert(IndexFairLaunch.InvalidConfig.selector);
+        launcher.createLaunch(params, daoCfg);
+
+        params.launchpadFeeBps = 150;
+        params.launchpadRecipient = address(0);
+        vm.prank(creator);
+        vm.expectRevert(IndexFairLaunch.ZeroAddress.selector);
+        launcher.createLaunch(params, daoCfg);
+
+        params.launchpadRecipient = address(launcher);
+        vm.prank(creator);
+        vm.expectRevert(IndexFairLaunch.ZeroAddress.selector);
+        launcher.createLaunch(params, daoCfg);
+
+        // Valid config: 1% launch fee + 1.5% additive launchpad fee = 2.5% total buy fee.
+        params.launchpadRecipient = launchpad;
+        params.launchpadFeeBps = 150;
+        params.startFeeBps = 100;
+        params.baseFeeBps = 100;
+
+        newTok.mint(creator, 800_000e18);
+        vm.startPrank(creator);
+        newTok.approve(address(launcher), 800_000e18);
+        uint256 id = launcher.createLaunch(params, daoCfg);
+        vm.stopPrank();
+
+        assertEq(
+            launcher.currentBuyFeeBps(id, address(weth)), 250, "1% launch + 1.5% launchpad"
+        );
+
+        // Partial buy on WETH: 40 WETH gross -> 39 WETH net, 0.4 WETH launch fee, 0.6 WETH launchpad fee.
+        vm.prank(alice);
+        launcher.buy(id, address(weth), 40e18, 1, alice, block.timestamp);
+        assertEq(launcher.contributed(id, alice, address(weth)), 39e18);
+
+        // Unauthorized caller cannot claim launchpad fees.
+        vm.prank(alice);
+        vm.expectRevert(IndexFairLaunch.NotLaunchpad.selector);
+        launcher.claimLaunchpadFees(id, alice);
+
+        // Launchpad can pull-claim mid-launch (while ACTIVE) to any destination `to`!
+        vm.prank(launchpad);
+        launcher.claimLaunchpadFees(id, launchpadVault);
+        assertEq(weth.balanceOf(launchpadVault), 0.6e18, "exact 1.5% launchpad fee, 0% SZR cut");
+
+        // Double claim reverts NothingToClaim.
+        vm.prank(launchpad);
+        vm.expectRevert(IndexFairLaunch.NothingToClaim.selector);
+        launcher.claimLaunchpadFees(id, launchpadVault);
+
+        // Finish filling all 3 quote assets -> auto-graduates with 0% price jump!
+        vm.prank(alice);
+        launcher.buy(id, address(weth), 80e18, 1, alice, block.timestamp);
+        vm.prank(bob);
+        launcher.buy(id, address(usdc), 220_000e6, 1, bob, block.timestamp);
+        vm.prank(charlie);
+        launcher.buy(id, address(wbtc), 5e8, 1, charlie, block.timestamp);
+
+        IndexPool pool = IndexPool(launcher.launchOf(id).indexPool);
+        assertTrue(pool.started(), "graduated cleanly");
+        assertApproxEqRel(_spotNewIn(pool, address(weth)), 1e15, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 2e18, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 4e13, 0.0001e18);
+
+        // Protocol cut is strictly 15% of launch fees (NOT launchpad fees!).
+        // Total net WETH = 100e18 at 2.5% total fee -> gross = 100 / 0.975 ~= 102.5641 WETH,
+        // launch fee ~= 1.025641 WETH -> 15% protocol cut ~= 0.153846 WETH.
+        uint256 wethBuf = daoHook.tokenInfoOf(address(pool), address(weth)).held;
+        uint256 wethProto = weth.balanceOf(protocol);
+        assertApproxEqRel(wethProto, (wethProto + wethBuf) * 15 / 100, 0.0001e18);
+
+        // Claim remaining launchpad fees post-graduation across all 3 currencies.
+        vm.prank(launchpad);
+        launcher.claimLaunchpadFees(id, launchpadVault);
+        assertApproxEqRel(
+            weth.balanceOf(launchpadVault), uint256(100e18) * 150 / 9750, 0.0001e18
+        );
+        assertApproxEqRel(
+            usdc.balanceOf(launchpadVault), uint256(200_000e6) * 150 / 9750, 0.0001e18
+        );
+        assertApproxEqRel(wbtc.balanceOf(launchpadVault), uint256(4e8) * 150 / 9750, 0.0001e18);
+
+        // Zero quote dust left in launcher after launchpad claims!
+        assertEq(weth.balanceOf(address(launcher)), 0);
+        assertEq(usdc.balanceOf(address(launcher)), 0);
+        assertEq(wbtc.balanceOf(address(launcher)), 0);
+    }
+
+    function testLaunchpadOnlyFeeWithZeroLaunchFeeAndExpirySolvency() public {
+        (address[] memory tokens, uint256[] memory weights, uint128[] memory targets) =
+            _sortedBasket(100e18, 200_000e6, 4e8);
+        IndexFairLaunch.LaunchParams memory params = _baseLaunchParams(tokens, weights, targets);
+        params.startFeeBps = 0;
+        params.baseFeeBps = 0;
+        params.launchpadRecipient = launchpad;
+        params.launchpadFeeBps = 200; // 2% launchpad-only fee
+        IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
+
+        newTok.mint(creator, 800_000e18);
+        vm.startPrank(creator);
+        newTok.approve(address(launcher), 800_000e18);
+        uint256 id = launcher.createLaunch(params, daoCfg);
+        vm.stopPrank();
+
+        assertEq(launcher.currentBuyFeeBps(id, address(weth)), 200);
+
+        // Alice buys with 50 WETH -> 49 WETH net principal, 1 WETH launchpad fee, 0 launch fee.
+        vm.prank(alice);
+        launcher.buy(id, address(weth), 50e18, 1, alice, block.timestamp);
+        assertEq(launcher.contributed(id, alice, address(weth)), 49e18);
+
+        // Expire: protocol gets 0, alice gets 49 WETH back, launchpad claims exact 1 WETH.
+        vm.warp(launcher.launchOf(id).deadline + 1);
+        launcher.expire(id);
+        assertEq(weth.balanceOf(protocol), 0, "0% protocol cut on launchpad-only fee");
+        assertEq(weth.balanceOf(treasury), 0);
+
+        uint256 aliceBefore = weth.balanceOf(alice);
+        vm.prank(alice);
+        launcher.refund(id);
+        assertEq(weth.balanceOf(alice) - aliceBefore, 49e18, "exact 1:1 principal refund");
+
+        vm.prank(launchpad);
+        launcher.claimLaunchpadFees(id, launchpadVault);
+        assertEq(
+            weth.balanceOf(launchpadVault),
+            1e18,
+            "launchpad claims 100% of its fee after expiry"
+        );
+        assertEq(weth.balanceOf(address(launcher)), 0, "zero WETH stranded");
+    }
+
     function testFuzzMultiBuyerMultiCurrencyExactSolvencyAndRefunds(
         uint256 aWeth,
         uint256 bUsdc,
         uint256 cWbtc,
         uint16 lpBps,
+        uint16 launchpadFeeBps,
         uint256 multWad
     ) public {
         aWeth = bound(aWeth, 1e18, 90e18);
         bUsdc = bound(bUsdc, 1_000e6, 180_000e6);
         cWbtc = bound(cWbtc, 0.05e8, 3.5e8);
         lpBps = uint16(bound(lpBps, 5000, 10_000));
+        launchpadFeeBps = uint16(bound(launchpadFeeBps, 0, 500));
         multWad = bound(multWad, 1.25e18, 25e18);
 
-        (address[] memory tokens, uint256[] memory weights, uint128[] memory targets) =
-            _sortedBasket(100e18, 200_000e6, 4e8);
-        IndexFairLaunch.LaunchParams memory params = _baseLaunchParams(tokens, weights, targets);
-        params.lpQuoteBps = lpBps;
-        params.bufferQuoteBps = 10_000 - lpBps;
-        params.treasuryQuoteBps = 0;
-        params.priceMultipleWad = multWad;
-        params.minGraduationBps = 0; // force expiry path since all 3 buys < 100%
+        uint256 id;
+        {
+            (address[] memory tokens, uint256[] memory weights, uint128[] memory targets) =
+                _sortedBasket(100e18, 200_000e6, 4e8);
+            IndexFairLaunch.LaunchParams memory params =
+                _baseLaunchParams(tokens, weights, targets);
+            params.lpQuoteBps = lpBps;
+            params.bufferQuoteBps = 10_000 - lpBps;
+            params.treasuryQuoteBps = 0;
+            params.launchpadRecipient = launchpadFeeBps == 0 ? address(0) : launchpad;
+            params.launchpadFeeBps = launchpadFeeBps;
+            params.priceMultipleWad = multWad;
+            params.minGraduationBps = 0; // force expiry path since all 3 buys < 100%
 
-        IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
+            IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
-        // Compute generous approval & mint for creator.
-        newTok.mint(creator, 5_000_000e18);
-        vm.startPrank(creator);
-        newTok.approve(address(launcher), type(uint256).max);
-        uint256 id = launcher.createLaunch(params, daoCfg);
-        vm.stopPrank();
+            newTok.mint(creator, 5_000_000e18);
+            vm.startPrank(creator);
+            newTok.approve(address(launcher), type(uint256).max);
+            id = launcher.createLaunch(params, daoCfg);
+            vm.stopPrank();
+        }
 
         vm.prank(alice);
         (, uint256 aOut) = launcher.buy(id, address(weth), aWeth, 1, alice, block.timestamp);
@@ -622,7 +775,7 @@ contract IndexFairLaunchTest is Test {
         IndexFairLaunch.LaunchConfig memory lc = launcher.launchOf(id);
         assertEq(aOut + bOut + cOut, lc.saleAllocation - lc.remainingSale, "exact sold NEW");
 
-        // Expire and verify exact 1:1 refunds leave zero dust in launcher!
+        // Expire and verify exact 1:1 refunds + launchpad fee claim leave zero dust in launcher!
         vm.warp(lc.deadline + 1);
         launcher.expire(id);
 
@@ -632,6 +785,10 @@ contract IndexFairLaunchTest is Test {
         launcher.refund(id);
         vm.prank(charlie);
         launcher.refund(id);
+        if (launchpadFeeBps != 0) {
+            vm.prank(launchpad);
+            launcher.claimLaunchpadFees(id, launchpadVault);
+        }
 
         assertEq(weth.balanceOf(address(launcher)), 0, "exact WETH solvency");
         assertEq(usdc.balanceOf(address(launcher)), 0, "exact USDC solvency");
