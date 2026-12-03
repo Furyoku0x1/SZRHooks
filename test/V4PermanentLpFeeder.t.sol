@@ -297,7 +297,7 @@ contract V4PermanentLpFeederTest is Test {
                 mode: DaoTreasuryHook.Mode.BURN_OR_RETIRE,
                 absorptionBps: 8000,
                 maxPremiumBps: 10_000,
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );
@@ -637,5 +637,45 @@ contract V4PermanentLpFeederTest is Test {
         assertEq(weth.balanceOf(address(feeder)), 0);
         assertEq(usdc.balanceOf(address(feeder)), 0);
         assertEq(feeder.positionOf(id).liquidity, 1000);
+    }
+
+    function testV4DaoFeesRouteToLpStakingRewardsInStakeRewardsMode() public {
+        vm.prank(daoManager);
+        hook.updateConfig(
+            address(indexPool),
+            DaoTreasuryHook.Mode.STAKE_REWARDS,
+            address(0),
+            8000,
+            10_000,
+            0,
+            TWAP_WINDOW
+        );
+
+        V4PoolKey memory key = _pairKey(address(dao), address(weth));
+        v4pm.setRates(key, 1, 1);
+
+        vm.startPrank(daoManager);
+        uint256 id = feeder.createPosition(
+            address(indexPool), key, -600, 600, feeder.PERMANENT_LOCK(), daoTreasury
+        );
+        feeder.addLiquidity(id, 1000, 1000, 1000, block.timestamp, "");
+        vm.stopPrank();
+
+        // Accrue 500 DAO + 2 WETH v4 swap fees on the DAO/WETH v4 pool.
+        uint128 f0 = key.currency0 == address(dao) ? uint128(500e18) : uint128(2e18);
+        uint128 f1 = key.currency0 == address(dao) ? uint128(2e18) : uint128(500e18);
+        dao.mint(address(this), 500e18);
+        weth.mint(address(this), 2e18);
+        dao.approve(address(v4pm), 500e18);
+        weth.approve(address(v4pm), 2e18);
+        v4pm.accrueFees(address(feeder), key, -600, 600, bytes32(id + 1), f0, f1);
+
+        vm.prank(keeper);
+        feeder.collectAndFund(id, "");
+
+        // WETH funds buyback buffer, DAO streams directly into LP staking rewards (queued until LP stakes)!
+        assertEq(hook.tokenInfoOf(address(indexPool), address(weth)).held, 2e18);
+        assertEq(hook.rewardStateOf(address(indexPool)).queuedRewards, 500e18);
+        assertEq(dao.balanceOf(address(hook)), 500e18);
     }
 }

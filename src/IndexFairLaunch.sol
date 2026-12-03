@@ -2,7 +2,6 @@
 pragma solidity 0.8.30;
 
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
-import { ReentrancyGuardTransient } from "solady/utils/ReentrancyGuardTransient.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { DaoTreasuryHook } from "./DaoTreasuryHook.sol";
 import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IIndexPool.sol";
@@ -24,7 +23,7 @@ import { IPostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol"
 ///   3. If the launch misses its liquidity target by `deadline`, `expire()` returns 100% of
 ///      escrowed `newToken` to the creator and opens exact 1:1 `refund()` in every buyer's
 ///      original quote currency(ies).
-contract IndexFairLaunch is ReentrancyGuardTransient {
+contract IndexFairLaunch {
     using FixedPointMathLib for uint256;
 
     enum LaunchState {
@@ -79,7 +78,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         DaoTreasuryHook.Mode mode;
         uint16 absorptionBps;
         uint16 maxPremiumBps;
-        uint16 donateSplitBps;
+        uint16 rewardSplitBps;
         uint32 twapWindow;
         bool stakeLpInHook;
         bool autoHarvest;
@@ -142,7 +141,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         DaoTreasuryHook.Mode mode;
         uint16 absorptionBps;
         uint16 maxPremiumBps;
-        uint16 donateSplitBps;
+        uint16 rewardSplitBps;
         uint32 twapWindow;
         bool stakeLpInHook;
         bool autoHarvest;
@@ -185,8 +184,10 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         public contributed;
     /// Locked `IDX` LP shares held by this contract when not staked into `DaoTreasuryHook`.
     mapping(uint256 id => uint256) public lockedLp;
+    bool internal transient _locked;
 
     error ZeroAddress();
+    error Reentrancy();
     error UnknownLaunch();
     error InvalidConfig();
     error InvalidState();
@@ -247,8 +248,15 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         protocol = factory_.protocol();
     }
 
-    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
-        return false;
+    modifier nonReentrant() {
+        _lock();
+        _;
+        _locked = false;
+    }
+
+    function _lock() internal {
+        if (_locked) revert Reentrancy();
+        _locked = true;
     }
 
     // -------------------------------------------------------------------------
@@ -440,7 +448,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         amount = purchasedNew[launchId][msg.sender];
         if (amount == 0) revert NothingToClaim();
         purchasedNew[launchId][msg.sender] = 0;
-        SafeTransferLib.safeTransfer(cfg.newToken, msg.sender, amount);
+        _transfer(cfg.newToken, msg.sender, amount);
         emit Claimed(launchId, msg.sender, amount);
     }
 
@@ -467,15 +475,13 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             if (fees == 0) continue;
             qs[i].accruedFees = 0;
             uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
-            if (protoCut != 0) SafeTransferLib.safeTransfer(qs[i].token, protocol, protoCut);
+            if (protoCut != 0) _transfer(qs[i].token, protocol, protoCut);
             uint256 remFee = fees - protoCut;
-            if (remFee != 0) {
-                SafeTransferLib.safeTransfer(qs[i].token, cfg.treasuryRecipient, remFee);
-            }
+            if (remFee != 0) _transfer(qs[i].token, cfg.treasuryRecipient, remFee);
         }
 
         uint256 totalNew = uint256(cfg.saleAllocation) + uint256(cfg.lpReserve);
-        SafeTransferLib.safeTransfer(cfg.newToken, cfg.creator, totalNew);
+        _transfer(cfg.newToken, cfg.creator, totalNew);
         emit LaunchExpired(launchId, totalNew);
     }
 
@@ -493,7 +499,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             any = true;
             contributed[launchId][msg.sender][tok] = 0;
             qs[i].raised -= uint128(amt);
-            SafeTransferLib.safeTransfer(tok, msg.sender, amt);
+            _transfer(tok, msg.sender, amt);
         }
         if (!any) revert NothingToClaim();
         purchasedNew[launchId][msg.sender] = 0;
@@ -515,7 +521,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint256 avail = lockedLp[launchId];
         if (shares > avail) revert InsufficientBalance();
         lockedLp[launchId] = avail - shares;
-        SafeTransferLib.safeTransfer(cfg.indexPool, to, shares);
+        _transfer(cfg.indexPool, to, shares);
         emit LpWithdrawn(launchId, to, shares);
     }
 
@@ -535,7 +541,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             if (amt == 0) continue;
             any = true;
             qs[i].launchpadFees = 0;
-            SafeTransferLib.safeTransfer(qs[i].token, to, amt);
+            _transfer(qs[i].token, to, amt);
             emit LaunchpadFeesClaimed(launchId, to, qs[i].token, amt);
         }
         if (!any) revert NothingToClaim();
@@ -633,10 +639,6 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             if (daoCfg.maxPerSwap.length != n || daoCfg.maxPerDay.length != n) {
                 revert InvalidConfig();
             }
-            if (
-                daoCfg.mode == DaoTreasuryHook.Mode.DONATE_TO_POOL
-                    && (daoCfg.stakeLpInHook || daoCfg.autoHarvest)
-            ) revert InvalidConfig();
         } else if (p.postHookMode == PostHookMode.CUSTOM_CALLBACK) {
             if (p.postHook == address(0)) revert ZeroAddress();
         }
@@ -729,7 +731,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             mode: d.mode,
             absorptionBps: d.absorptionBps,
             maxPremiumBps: d.maxPremiumBps,
-            donateSplitBps: d.donateSplitBps,
+            rewardSplitBps: d.rewardSplitBps,
             twapWindow: d.twapWindow,
             stakeLpInHook: d.stakeLpInHook,
             autoHarvest: d.autoHarvest,
@@ -873,7 +875,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         address pool = cfg.indexPool;
         address[] memory poolToks = IIndexPool(pool).tokens();
         for (uint256 i; i < poolToks.length; i++) {
-            SafeTransferLib.safeApprove(poolToks[i], pool, amounts[i]);
+            _approve(poolToks[i], pool, amounts[i]);
         }
         IIndexPool(pool).start(amounts, shares, block.timestamp);
         uint256 idxBal = SafeTransferLib.balanceOf(pool, address(this));
@@ -882,9 +884,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         uint256 unusedNew = (uint256(cfg.lpReserve) + cfg.remainingSale) - lpNew;
         cfg.remainingSale = 0;
         if (unusedNew != 0) {
-            SafeTransferLib.safeTransfer(
-                cfg.newToken, cfg.burnUnsold ? DEAD : cfg.creator, unusedNew
-            );
+            _transfer(cfg.newToken, cfg.burnUnsold ? DEAD : cfg.creator, unusedNew);
         }
 
         // Activate post-launch hook & route remaining raised quote split + buy fees.
@@ -943,22 +943,16 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         _routeNonDaoExtras(launchId, cfg, startAmounts);
 
         if (cfg.postHookMode == PostHookMode.CUSTOM_CALLBACK) {
-            if (cfg.lpUnlockTime == 0) {
-                SafeTransferLib.safeTransfer(cfg.indexPool, cfg.lpRecipient, idxBal);
-            } else {
-                lockedLp[launchId] = idxBal;
-            }
+            if (cfg.lpUnlockTime == 0) _transfer(cfg.indexPool, cfg.lpRecipient, idxBal);
+            else lockedLp[launchId] = idxBal;
             IPostLaunchInitializer(cfg.postHook)
                 .onLaunchGraduated(cfg.indexPool, idxBal, _customInitData[launchId]);
             return;
         }
 
         // PostHookMode.NONE
-        if (cfg.lpUnlockTime == 0) {
-            SafeTransferLib.safeTransfer(cfg.indexPool, cfg.lpRecipient, idxBal);
-        } else {
-            lockedLp[launchId] = idxBal;
-        }
+        if (cfg.lpUnlockTime == 0) _transfer(cfg.indexPool, cfg.lpRecipient, idxBal);
+        else lockedLp[launchId] = idxBal;
     }
 
     function _activateDaoTreasuryHook(
@@ -980,7 +974,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
                 mode: d.mode,
                 absorptionBps: d.absorptionBps,
                 maxPremiumBps: d.maxPremiumBps,
-                donateSplitBps: d.donateSplitBps,
+                rewardSplitBps: d.rewardSplitBps,
                 twapWindow: d.twapWindow
             })
         );
@@ -988,7 +982,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         _fundDaoHookExtras(launchId, cfg, daoHook, startAmounts);
 
         if (d.stakeLpInHook) {
-            SafeTransferLib.safeApprove(pool, address(daoHook), idxBal);
+            _approve(pool, address(daoHook), idxBal);
             daoHook.stakeShares(pool, idxBal);
             if (cfg.lpUnlockTime == PERMANENT_LOCK) {
                 daoHook.lockSharesPermanently(pool);
@@ -997,7 +991,7 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             }
             if (d.autoHarvest) daoHook.setAutoHarvest(pool, true, d.minHarvestBps);
         } else if (cfg.lpUnlockTime == 0) {
-            SafeTransferLib.safeTransfer(pool, cfg.lpRecipient, idxBal);
+            _transfer(pool, cfg.lpRecipient, idxBal);
         } else {
             lockedLp[launchId] = idxBal;
         }
@@ -1036,17 +1030,15 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             if (fees != 0) {
                 qs[i].accruedFees = 0;
                 uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
-                if (protoCut != 0) SafeTransferLib.safeTransfer(tok, protocol, protoCut);
+                if (protoCut != 0) _transfer(tok, protocol, protoCut);
                 toBuf += fees - protoCut;
             }
 
             if (toBuf != 0) {
-                SafeTransferLib.safeApprove(tok, address(daoHook), toBuf);
+                _approve(tok, address(daoHook), toBuf);
                 daoHook.fund(pool, tok, toBuf);
             }
-            if (toTreas != 0) {
-                SafeTransferLib.safeTransfer(tok, cfg.treasuryRecipient, toTreas);
-            }
+            if (toTreas != 0) _transfer(tok, cfg.treasuryRecipient, toTreas);
         }
     }
 
@@ -1063,12 +1055,10 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
             if (fees != 0) {
                 qs[i].accruedFees = 0;
                 uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
-                if (protoCut != 0) SafeTransferLib.safeTransfer(tok, protocol, protoCut);
+                if (protoCut != 0) _transfer(tok, protocol, protoCut);
                 toTreas += fees - protoCut;
             }
-            if (toTreas != 0) {
-                SafeTransferLib.safeTransfer(tok, cfg.treasuryRecipient, toTreas);
-            }
+            if (toTreas != 0) _transfer(tok, cfg.treasuryRecipient, toTreas);
         }
     }
 
@@ -1087,6 +1077,14 @@ contract IndexFairLaunch is ReentrancyGuardTransient {
         if (SafeTransferLib.balanceOf(token, address(this)) != before + amount) {
             revert TransferMismatch();
         }
+    }
+
+    function _transfer(address token, address to, uint256 amount) internal {
+        SafeTransferLib.safeTransfer(token, to, amount);
+    }
+
+    function _approve(address token, address spender, uint256 amount) internal {
+        SafeTransferLib.safeApprove(token, spender, amount);
     }
 
     function _minPoolStartRaw(address token) internal view returns (uint256) {

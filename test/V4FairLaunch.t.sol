@@ -133,7 +133,7 @@ contract V4FairLaunchTest is Test {
                 mode: DaoTreasuryHook.Mode.BURN_OR_RETIRE,
                 absorptionBps: 8000,
                 maxPremiumBps: 10_000,
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );

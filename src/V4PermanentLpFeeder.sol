@@ -500,9 +500,18 @@ contract V4PermanentLpFeeder is IV4UnlockCallback, ReentrancyGuardTransient {
         }
 
         DaoTreasuryHook.PoolConfig memory cfg = hook.configOf(indexPool);
-        if (currency == cfg.daoToken && cfg.mode != DaoTreasuryHook.Mode.DONATE_TO_POOL) {
-            SafeTransferLib.safeTransfer(currency, cfg.recipient, amount);
-            return;
+        if (currency == cfg.daoToken) {
+            if (cfg.mode == DaoTreasuryHook.Mode.STAKE_REWARDS) {
+                SafeTransferLib.safeApprove(currency, address(hook), amount);
+                try hook.fundRewards(indexPool, amount) {
+                    return;
+                } catch {
+                    SafeTransferLib.safeApprove(currency, address(hook), 0);
+                }
+            } else {
+                SafeTransferLib.safeTransfer(currency, cfg.recipient, amount);
+                return;
+            }
         }
 
         SafeTransferLib.safeTransfer(currency, pos.fallbackRecipient, amount);

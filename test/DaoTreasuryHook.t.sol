@@ -126,7 +126,7 @@ contract DaoTreasuryHookTest is Test {
                 mode: DaoTreasuryHook.Mode.BURN_OR_RETIRE,
                 absorptionBps: 8000, // absorb 80% of sell price impact
                 maxPremiumBps: 10_000, // never buy above EWMA
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );
@@ -283,11 +283,29 @@ contract DaoTreasuryHookTest is Test {
         assertLe(_spotIn(address(usdc)), preSpotUsdc, "never overshoot pre-swap USDC price");
     }
 
-    function testDonateToPoolModeCompoundsGrowthIndex() public {
+    function testStakeRewardsModeStreamsZeroFeeDaoToStakedLpsProportionally() public {
+        address lp1 = makeAddr("lp1");
+        address lp2 = makeAddr("lp2");
+        vm.startPrank(creator);
+        pool.transfer(lp1, 300_000e18);
+        pool.transfer(lp2, 100_000e18);
+        vm.stopPrank();
+
+        // LP1 stakes 300k (75%), LP2 stakes 100k (25%).
+        vm.startPrank(lp1);
+        pool.approve(address(hook), 300_000e18);
+        hook.stakeLp(address(pool), 300_000e18);
+        vm.stopPrank();
+
+        vm.startPrank(lp2);
+        pool.approve(address(hook), 100_000e18);
+        hook.stakeLp(address(pool), 100_000e18);
+        vm.stopPrank();
+
         vm.prank(daoManager);
         hook.updateConfig(
             address(pool),
-            DaoTreasuryHook.Mode.DONATE_TO_POOL,
+            DaoTreasuryHook.Mode.STAKE_REWARDS,
             address(0),
             8000,
             10_000,
@@ -297,25 +315,48 @@ contract DaoTreasuryHookTest is Test {
         _fundHook(address(pool), weth, 20e18);
         vm.warp(block.timestamp + TWAP_WINDOW);
 
-        uint256 growthBefore = pool.growthIndex();
         uint256 owedBefore = pool.owed(address(dao));
+        uint256 hookDaoBefore = dao.balanceOf(address(hook));
 
         vm.prank(trader);
         pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
 
-        uint256 unreleased = pool.unreleased(address(dao));
-        assertGt(unreleased, 0, "bought DAO should stream via 3-day donate release");
-        assertGt(pool.owed(address(dao)), owedBefore, "protocol receives 30% donation cut");
-
-        // After 3 days, full donation releases and raises growthIndex.
-        vm.warp(block.timestamp + 3 days);
-        assertEq(pool.unreleased(address(dao)), 0);
-        assertGt(
-            pool.growthIndex(), growthBefore, "growthIndex increases from streamed donation"
+        uint256 boughtDao = dao.balanceOf(address(hook)) - hookDaoBefore;
+        assertGt(boughtDao, 0, "bought DAO held in hook for LP stakers");
+        assertEq(pool.unreleased(address(dao)), 0, "no IndexPool.donate() used");
+        assertEq(
+            pool.owed(address(dao)),
+            owedBefore + (40_000e18 * SWAP_FEE / WAD) * 1500 / 10_000,
+            "zero 30% donation cut -- only normal swap fee cut"
         );
+
+        // Anti-JIT check: at t = 0 right after buyback, earned rewards are 0!
+        assertEq(hook.earnedRewards(address(pool), lp1), 0, "anti-JIT: 0 instant drop");
+        assertEq(hook.earnedRewards(address(pool), lp2), 0, "anti-JIT: 0 instant drop");
+
+        // After full 3-day stream: LP1 gets 75%, LP2 gets 25% of 100% of boughtDao!
+        vm.warp(block.timestamp + 3 days);
+        vm.prank(lp1);
+        uint256 r1 = hook.claimRewards(address(pool), lp1);
+        vm.prank(lp2);
+        (uint256 exitedShares, uint256 r2) = hook.exitLp(address(pool), lp2);
+
+        assertEq(exitedShares, 100_000e18, "LP2 unstaked 100% of principal shares");
+        assertEq(pool.balanceOf(lp2), 100_000e18);
+        assertApproxEqRel(r1, boughtDao * 3 / 4, 0.0001e18, "LP1 earned 75% (0% fee)");
+        assertApproxEqRel(r2, boughtDao / 4, 0.0001e18, "LP2 earned 25% (0% fee)");
+        assertLe(r1 + r2, boughtDao, "strict solvency: never overpays");
     }
 
-    function testAccumulateModeWithDonateSplit() public {
+    function testAccumulateModeWithRewardSplit() public {
+        address lp1 = makeAddr("lp1");
+        vm.prank(creator);
+        pool.transfer(lp1, 200_000e18);
+        vm.startPrank(lp1);
+        pool.approve(address(hook), 200_000e18);
+        hook.stakeLp(address(pool), 200_000e18);
+        vm.stopPrank();
+
         vm.prank(daoManager);
         hook.updateConfig(
             address(pool),
@@ -323,7 +364,7 @@ contract DaoTreasuryHookTest is Test {
             daoTreasury,
             8000,
             10_000,
-            2500, // 25% donated to pool, 75% to daoTreasury
+            2500, // 25% streamed to LP stakers (0% fee!), 75% to daoTreasury
             TWAP_WINDOW
         );
         _fundHook(address(pool), usdc, 40_000e6);
@@ -333,11 +374,15 @@ contract DaoTreasuryHookTest is Test {
         pool.swap(address(dao), address(usdc), 40_000e18, true, 0, trader, block.timestamp);
 
         uint256 toTreasury = dao.balanceOf(daoTreasury);
-        uint256 unreleased = pool.unreleased(address(dao));
+        uint256 toStakers = dao.balanceOf(address(hook));
         assertGt(toTreasury, 0, "75% goes to daoTreasury");
-        assertGt(unreleased, 0, "25% donated to pool");
-        // donated gross = unreleased / 0.7; roughly 1/3 of toTreasury
-        assertApproxEqRel(unreleased * 10_000 / 7000, toTreasury / 3, 0.01e18);
+        assertGt(toStakers, 0, "25% streams to LP stakers");
+        assertApproxEqRel(toStakers, toTreasury / 3, 0.0001e18, "exact 25/75 split with 0% cut");
+
+        vm.warp(block.timestamp + 3 days);
+        vm.prank(lp1);
+        uint256 claimed = hook.claimRewards(address(pool), lp1);
+        assertApproxEqAbs(claimed, toStakers, 10, "LP1 claims full 25% slice");
     }
 
     // -------------------------------------------------------------------------
@@ -510,7 +555,7 @@ contract DaoTreasuryHookTest is Test {
                 mode: DaoTreasuryHook.Mode.BURN_OR_RETIRE,
                 absorptionBps: 8000,
                 maxPremiumBps: 10_000,
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );
@@ -583,7 +628,7 @@ contract DaoTreasuryHookTest is Test {
                 mode: DaoTreasuryHook.Mode.BURN_OR_RETIRE,
                 absorptionBps: 5000,
                 maxPremiumBps: 10_000,
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );
@@ -804,26 +849,33 @@ contract DaoTreasuryHookTest is Test {
         );
     }
 
-    function testUnstakeSharesPreservesPerShareBaselineAndDonateModeGuard() public {
+    function testUnstakeSharesPreservesPerShareBaselineAndWorksInStakeRewardsMode() public {
         _stakeFromCreator(pool, daoManager, 400_000e18);
 
-        // Cannot switch to DONATE_TO_POOL while shares are staked (prevents circular 30% cut).
-        vm.prank(daoManager);
-        vm.expectRevert(DaoTreasuryHook.InvalidConfig.selector);
+        // Switching to STAKE_REWARDS while POL shares are staked + autoHarvest active IS allowed!
+        vm.startPrank(daoManager);
+        hook.setAutoHarvest(address(pool), true, 10);
         hook.updateConfig(
             address(pool),
-            DaoTreasuryHook.Mode.DONATE_TO_POOL,
+            DaoTreasuryHook.Mode.STAKE_REWARDS,
             address(0),
             8000,
             10_000,
             0,
             TWAP_WINDOW
         );
+        vm.stopPrank();
 
-        vm.prank(daoManager);
-        hook.setAutoHarvest(address(pool), true, 10);
+        // Stake external LP shares (completely isolated from DAO POL!).
+        address lp1 = makeAddr("lp1");
+        vm.prank(creator);
+        pool.transfer(lp1, 100_000e18);
+        vm.startPrank(lp1);
+        pool.approve(address(hook), 100_000e18);
+        hook.stakeLp(address(pool), 100_000e18);
+        vm.stopPrank();
 
-        // Generate fees, then partially unstake 150k shares.
+        // Generate fees, then partially unstake 150k DAO POL shares.
         _generateSwapFees(4);
         uint256 lastGrowthBefore = hook.stakeStateOf(address(pool)).lastGrowthIndex;
 
@@ -831,55 +883,32 @@ contract DaoTreasuryHookTest is Test {
         hook.unstakeShares(address(pool), daoTreasury, 150_000e18);
         assertEq(pool.balanceOf(daoTreasury), 150_000e18);
         assertEq(hook.stakeStateOf(address(pool)).stakedShares, 250_000e18);
+        assertEq(hook.lpStakedOf(address(pool), lp1), 100_000e18, "external LP untouched");
         assertEq(
             hook.stakeStateOf(address(pool)).lastGrowthIndex,
             lastGrowthBefore,
             "partial unstake preserves per-share baseline"
         );
 
-        // Remaining 250k shares still harvest their accrued fees.
+        // Harvest DAO POL fees: non-DAO refills buffers, harvested DAO streams to external LP1!
         uint256 burned = hook.harvestLpFees(address(pool));
         assertGt(burned, 0);
+        assertEq(
+            hook.lpStakedOf(address(pool), lp1), 100_000e18, "harvest never burns LP1 shares"
+        );
 
-        // Full unstake resets stakedShares & lastGrowthIndex to 0.
+        vm.warp(block.timestamp + 3 days);
+        vm.prank(lp1);
+        uint256 lp1Reward = hook.claimRewards(address(pool), lp1);
+        assertGt(lp1Reward, 0, "100% of harvested POL DAO fees streamed to external LP stakers");
+
+        // Full DAO POL unstake resets stakedShares & lastGrowthIndex to 0 without affecting LP1.
         uint256 remaining = hook.stakeStateOf(address(pool)).stakedShares;
         vm.prank(daoManager);
         hook.unstakeShares(address(pool), daoTreasury, remaining);
         assertEq(hook.stakeStateOf(address(pool)).stakedShares, 0);
         assertEq(hook.stakeStateOf(address(pool)).lastGrowthIndex, 0);
-
-        // Still blocked while autoHarvest == true; succeeds once disabled.
-        vm.prank(daoManager);
-        vm.expectRevert(DaoTreasuryHook.InvalidConfig.selector);
-        hook.updateConfig(
-            address(pool),
-            DaoTreasuryHook.Mode.DONATE_TO_POOL,
-            address(0),
-            8000,
-            10_000,
-            0,
-            TWAP_WINDOW
-        );
-
-        vm.startPrank(daoManager);
-        hook.setAutoHarvest(address(pool), false, 0);
-        hook.updateConfig(
-            address(pool),
-            DaoTreasuryHook.Mode.DONATE_TO_POOL,
-            address(0),
-            8000,
-            10_000,
-            0,
-            TWAP_WINDOW
-        );
-
-        // Staking and enabling autoHarvest are rejected while in DONATE_TO_POOL mode.
-        vm.expectRevert(DaoTreasuryHook.InvalidConfig.selector);
-        hook.setAutoHarvest(address(pool), true, 10);
-
-        vm.expectRevert(DaoTreasuryHook.InvalidConfig.selector);
-        hook.stakeShares(address(pool), 1000e18);
-        vm.stopPrank();
+        assertEq(pool.balanceOf(address(hook)), 100_000e18, "exact LP1 shares remain in hook");
     }
 
     function testMultiPoolStakedSharesIsolation() public {
@@ -906,7 +935,7 @@ contract DaoTreasuryHookTest is Test {
                 mode: DaoTreasuryHook.Mode.ACCUMULATE,
                 absorptionBps: 8000,
                 maxPremiumBps: 10_000,
-                donateSplitBps: 0,
+                rewardSplitBps: 0,
                 twapWindow: TWAP_WINDOW
             })
         );
@@ -1048,5 +1077,123 @@ contract DaoTreasuryHookTest is Test {
                 .fullMulDiv(pool.growthIndex(), WAD),
             uint256(500_000e18).fullMulDiv(initialGrowth, WAD)
         );
+    }
+
+    function testLpStakingQueuePauseResumeAndSetRewardDuration() public {
+        address lp1 = makeAddr("lp1");
+        address lp2 = makeAddr("lp2");
+        vm.startPrank(creator);
+        pool.transfer(lp1, 100_000e18);
+        pool.transfer(lp2, 100_000e18);
+        vm.stopPrank();
+
+        // Manager sets a 1-day reward stream duration.
+        vm.prank(daoManager);
+        hook.setRewardDuration(address(pool), 1 days);
+        assertEq(hook.rewardStateOf(address(pool)).rewardDuration, 1 days);
+
+        // Fund 1,000 DAO BEFORE anyone stakes -> queues safely with zero loss!
+        dao.mint(daoManager, 1_000e18);
+        vm.startPrank(daoManager);
+        dao.approve(address(hook), 1_000e18);
+        hook.fundRewards(address(pool), 1_000e18);
+        vm.stopPrank();
+        assertEq(hook.rewardStateOf(address(pool)).queuedRewards, 1_000e18);
+        assertEq(hook.rewardStateOf(address(pool)).periodFinish, 0);
+
+        // Time passes with 0 stakers: queuedRewards stays 100% intact.
+        vm.warp(block.timestamp + 5 days);
+        assertEq(hook.rewardStateOf(address(pool)).queuedRewards, 1_000e18);
+
+        // LP1 stakes -> stream starts immediately for 1 day!
+        vm.startPrank(lp1);
+        pool.approve(address(hook), 100_000e18);
+        hook.stakeLp(address(pool), 100_000e18);
+        vm.stopPrank();
+        assertEq(hook.rewardStateOf(address(pool)).queuedRewards, 0);
+        assertEq(hook.rewardStateOf(address(pool)).periodFinish, block.timestamp + 1 days);
+
+        // Halfway through (12 hours), LP1 exits completely -> receives ~500 DAO, remaining ~500 pauses!
+        vm.warp(block.timestamp + 12 hours);
+        vm.prank(lp1);
+        (, uint256 r1) = hook.exitLp(address(pool), lp1);
+        assertApproxEqRel(r1, 500e18, 0.0001e18, "LP1 gets first half");
+        assertApproxEqRel(
+            hook.rewardStateOf(address(pool)).queuedRewards,
+            500e18,
+            0.0001e18,
+            "second half paused in queue when last LP exited"
+        );
+
+        // 10 days later with 0 stakers, LP2 stakes and earns the entire paused ~500 DAO!
+        vm.warp(block.timestamp + 10 days);
+        vm.startPrank(lp2);
+        pool.approve(address(hook), 100_000e18);
+        hook.stakeLp(address(pool), 100_000e18);
+        vm.stopPrank();
+
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(lp2);
+        uint256 r2 = hook.claimRewards(address(pool), lp2);
+        assertApproxEqRel(r2, 500e18, 0.0001e18, "LP2 earns resumed paused stream");
+        assertLe(r1 + r2, 1_000e18, "strict solvency");
+        assertGe(r1 + r2, 1_000e18 - 10, "virtually zero rounding dust");
+    }
+
+    function testFuzzLpStakingMultiUserStreamingSolvency(
+        uint256 stake1,
+        uint256 stake2,
+        uint256 reward1,
+        uint256 reward2,
+        uint256 dt1,
+        uint256 dt2
+    ) public {
+        stake1 = bound(stake1, 1e15, 400_000e18);
+        stake2 = bound(stake2, 1e15, 400_000e18);
+        reward1 = bound(reward1, 1e12, 500_000e18);
+        reward2 = bound(reward2, 1e12, 500_000e18);
+        dt1 = bound(dt1, 1, 5 days);
+        dt2 = bound(dt2, 1, 5 days);
+
+        address lp1 = makeAddr("lp1");
+        address lp2 = makeAddr("lp2");
+        vm.startPrank(creator);
+        pool.transfer(lp1, stake1);
+        pool.transfer(lp2, stake2);
+        vm.stopPrank();
+
+        vm.startPrank(lp1);
+        pool.approve(address(hook), stake1);
+        hook.stakeLp(address(pool), stake1);
+        vm.stopPrank();
+
+        dao.mint(daoManager, reward1 + reward2);
+        vm.startPrank(daoManager);
+        dao.approve(address(hook), reward1 + reward2);
+        hook.fundRewards(address(pool), reward1);
+        vm.stopPrank();
+
+        vm.warp(block.timestamp + dt1);
+
+        vm.startPrank(lp2);
+        pool.approve(address(hook), stake2);
+        hook.stakeLp(address(pool), stake2);
+        vm.stopPrank();
+
+        vm.prank(daoManager);
+        hook.fundRewards(address(pool), reward2);
+
+        vm.warp(block.timestamp + dt2 + 3 days);
+
+        vm.prank(lp1);
+        (uint256 s1, uint256 r1) = hook.exitLp(address(pool), lp1);
+        vm.prank(lp2);
+        (uint256 s2, uint256 r2) = hook.exitLp(address(pool), lp2);
+
+        assertEq(s1, stake1);
+        assertEq(s2, stake2);
+        assertEq(pool.balanceOf(address(hook)), 0, "zero IDX shares left");
+        assertLe(r1 + r2, reward1 + reward2, "never overpays DAO rewards");
+        assertApproxEqRel(r1 + r2, reward1 + reward2, 0.0001e18, "all rewards distributed");
     }
 }

@@ -2,28 +2,27 @@
 pragma solidity 0.8.30;
 
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
-import { ReentrancyGuardTransient } from "solady/utils/ReentrancyGuardTransient.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { IIndexHook, IIndexHookCalls } from "./interfaces/IIndexHook.sol";
 import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IIndexPool.sol";
 
-/// @notice Multi-currency DAO treasury & dip-buyback hook for SZR `IndexPool`s.
+/// @notice Multi-currency DAO treasury, dip-buyback & LP staking-rewards hook for SZR `IndexPool`s.
 /// @dev Holds each participating DAO's deposited revenue buffer across any of the pool's non-DAO
 /// tokens (strictly isolated per pool). Optionally accepts staked `IndexPool` LP shares (POL) so
 /// accrued LP swap fees (`growthIndex` growth) can be harvested—permissionlessly or automatically
-/// inside `afterSwap`—to self-fund the multi-currency buyback buffers and retire the `daoToken`
-/// fee slice without shrinking principal value. When organic sell pressure pushes `daoToken` down
-/// inside `IndexPool`, `afterSwap` automatically buys `daoToken` back using `tokenOut` (or any
-/// other held revenue currency of the same pool, exploiting the N-token shared invariant), capped
-/// strictly at `min(preSwapPrice, ewmaPrice * maxPremiumBps)` so single-tx sandwiches cannot force
-/// inflated buybacks. Never reverts `Blocked()`: all swap-time failures fail silently so user
-/// swaps always execute.
-contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransient {
-    using FixedPointMathLib for uint256;
-
+/// inside `afterSwap`—to self-fund the multi-currency buyback buffers without shrinking principal
+/// value. Also includes a zero-fee, anti-JIT linear-streaming LP staking gauge (`stakeLp`,
+/// `unstakeLp`, `claimRewards`) so external LPs can stake `IDX` shares and earn bought-back
+/// `daoToken` rewards without paying `IndexPool.donate()`'s 30% donation cut. When organic sell
+/// pressure pushes `daoToken` down inside `IndexPool`, `afterSwap` automatically buys `daoToken`
+/// back using `tokenOut` (or any other held revenue currency of the same pool, exploiting the
+/// N-token shared invariant), capped strictly at `min(preSwapPrice, ewmaPrice * maxPremiumBps)` so
+/// single-tx sandwiches cannot force inflated buybacks. Never reverts `Blocked()`: all swap-time
+/// failures fail silently so user swaps always execute.
+contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
     enum Mode {
         BURN_OR_RETIRE,
-        DONATE_TO_POOL,
+        STAKE_REWARDS,
         ACCUMULATE
     }
 
@@ -34,7 +33,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         Mode mode;
         uint16 absorptionBps;
         uint16 maxPremiumBps;
-        uint16 donateSplitBps;
+        uint16 rewardSplitBps;
         uint32 twapWindow;
     }
 
@@ -44,7 +43,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         bool paused;
         uint16 absorptionBps;
         uint16 maxPremiumBps;
-        uint16 donateSplitBps;
+        uint16 rewardSplitBps;
         uint32 twapWindow;
         address daoToken;
         uint8 daoIndex;
@@ -79,24 +78,37 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint256 lastGrowthIndex;
     }
 
-    uint256 public constant WAD = 1e18;
-    uint256 public constant BPS = 10_000;
+    struct RewardState {
+        uint128 totalStaked;
+        uint64 rewardDuration;
+        uint64 periodFinish;
+        uint64 lastUpdateTime;
+        uint256 rewardRateScaled;
+        uint256 rewardPerShareStored;
+        uint256 queuedRewards;
+    }
+
+    uint256 internal constant WAD = 1e18;
+    uint256 internal constant RAY = 1e27;
+    uint256 internal constant BPS = 10_000;
     /// Sentinel `unlockTime` indicating permanently locked POL shares (irreversible).
     uint64 public constant PERMANENT_LOCK = type(uint64).max;
+    /// Default linear streaming window for LP staking rewards (defeats JIT staking).
+    uint64 internal constant DEFAULT_REWARD_DURATION = 3 days;
+    uint64 internal constant MIN_REWARD_DURATION = 1 hours;
+    uint64 internal constant MAX_REWARD_DURATION = 30 days;
     /// Never spend more than 25% of a pool token's balance in one buyback (inside IndexPool's 30%).
-    uint256 public constant MAX_SWAP_SHARE_BPS = 2500;
+    uint256 internal constant MAX_SWAP_SHARE_BPS = 2500;
     /// Matches IndexPool.MIN_TRADE (18-decimal).
-    uint256 public constant MIN_TRADE = 1e6;
-    uint256 public constant MIN_TWAP_WINDOW = 5 minutes;
-    uint256 public constant MAX_TWAP_WINDOW = 7 days;
+    uint256 internal constant MIN_TRADE = 1e6;
+    uint256 internal constant MIN_TWAP_WINDOW = 5 minutes;
+    uint256 internal constant MAX_TWAP_WINDOW = 7 days;
     /// Maximum upward EWMA jump per update (5%): defeats 1-block pump after a quiet period.
     uint256 public constant MAX_UP_STEP_BPS = 500;
     /// Minimum growthIndex increase (0.01%) required for permissionless LP-fee harvesting.
-    uint256 public constant MIN_HARVEST_BPS = 1;
+    uint256 internal constant MIN_HARVEST_BPS = 1;
     /// Minimum remaining gas inside `afterSwap` required to attempt an automatic LP-fee harvest.
-    uint256 public constant AUTO_HARVEST_MIN_GAS = 350_000;
-    /// Conservative 1 bps shave off powWad target so post-buyback price never overshoots pCap.
-    uint256 internal constant POW_MARGIN = 1e14;
+    uint256 internal constant AUTO_HARVEST_MIN_GAS = 350_000;
 
     IIndexPoolFactory public immutable factory;
 
@@ -104,16 +116,20 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
     mapping(address pool => address[8]) internal poolTokens;
     mapping(address pool => mapping(address token => TokenInfo)) internal tokenInfos;
     mapping(address pool => StakeState) internal stakes;
-    /// Fallback custody if `IndexPool.donate()` reverts in `DONATE_TO_POOL` mode (e.g. BalanceTooHigh).
-    mapping(address pool => uint256) public strandedDao;
+    mapping(address pool => RewardState) internal rewardStates;
+    mapping(address pool => mapping(address user => uint256)) internal lpStaked;
+    mapping(address pool => mapping(address user => uint256)) internal userRewardPerSharePaid;
+    mapping(address pool => mapping(address user => uint256)) internal userRewards;
 
     // Transient intra-swap snapshot written by `beforeSwap`, consumed by `afterSwap`.
+    bool internal transient _locked;
     address internal transient activePool;
     address internal transient activeOut;
     uint256 internal transient preBalanceDao;
     uint256 internal transient preBalanceOut;
 
     error ZeroAddress();
+    error Reentrancy();
     error UnknownPool();
     error WrongHook();
     error AlreadyConfigured();
@@ -143,7 +159,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         address recipient,
         uint16 absorptionBps,
         uint16 maxPremiumBps,
-        uint16 donateSplitBps,
+        uint16 rewardSplitBps,
         uint32 twapWindow
     );
     event PausedSet(address indexed pool, bool paused);
@@ -167,7 +183,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         address indexed payToken,
         uint256 spent,
         uint256 daoBought,
-        uint256 donated
+        uint256 rewardedToLps
     );
     event SharesStaked(
         address indexed pool, address indexed sender, uint256 shares, uint256 totalStaked
@@ -177,15 +193,35 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
     );
     event SharesLockedUntil(address indexed pool, uint64 unlockTime);
     event AutoHarvestSet(address indexed pool, bool enabled, uint16 minHarvestBps);
-    event LpFeesHarvested(address indexed pool, uint256 sharesBurned, uint256 daoRetired);
+    event LpFeesHarvested(address indexed pool, uint256 sharesBurned, uint256 daoOut);
+    event LpStaked(address indexed pool, address indexed user, uint256 shares);
+    event LpUnstaked(
+        address indexed pool, address indexed user, address indexed to, uint256 shares
+    );
+    event RewardsNotified(address indexed pool, uint256 amount, uint256 periodFinish);
+    event RewardsClaimed(
+        address indexed pool, address indexed user, address indexed to, uint256 amount
+    );
+    event RewardDurationSet(address indexed pool, uint64 duration);
 
     constructor(IIndexPoolFactory factory_) {
         if (address(factory_) == address(0)) revert ZeroAddress();
         factory = factory_;
     }
 
-    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
-        return false;
+    modifier nonReentrant() {
+        _lock();
+        _;
+        _unlock();
+    }
+
+    function _lock() internal {
+        if (_locked) revert Reentrancy();
+        _locked = true;
+    }
+
+    function _unlock() internal {
+        _locked = false;
     }
 
     // -------------------------------------------------------------------------
@@ -205,7 +241,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
             params.recipient,
             params.absorptionBps,
             params.maxPremiumBps,
-            params.donateSplitBps,
+            params.rewardSplitBps,
             params.twapWindow
         );
 
@@ -214,11 +250,12 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         cfg.mode = params.mode;
         cfg.absorptionBps = params.absorptionBps;
         cfg.maxPremiumBps = params.maxPremiumBps;
-        cfg.donateSplitBps = params.donateSplitBps;
+        cfg.rewardSplitBps = params.rewardSplitBps;
         cfg.twapWindow = params.twapWindow;
         cfg.daoToken = params.daoToken;
         cfg.recipient = params.recipient;
         cfg.swapFee = uint64(target.swapFee());
+        rewardStates[pool].rewardDuration = DEFAULT_REWARD_DURATION;
 
         _initTokens(pool, cfg, target, params.daoToken);
 
@@ -268,25 +305,21 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         address recipient,
         uint16 absorptionBps,
         uint16 maxPremiumBps,
-        uint16 donateSplitBps,
+        uint16 rewardSplitBps,
         uint32 twapWindow
     ) external nonReentrant {
         PoolConfig storage cfg = _onlyManager(pool);
-        if (
-            mode == Mode.DONATE_TO_POOL
-                && (stakes[pool].stakedShares != 0 || stakes[pool].autoHarvest)
-        ) revert InvalidConfig();
         _validatePolicy(
-            mode, recipient, absorptionBps, maxPremiumBps, donateSplitBps, twapWindow
+            mode, recipient, absorptionBps, maxPremiumBps, rewardSplitBps, twapWindow
         );
         cfg.mode = mode;
         cfg.recipient = recipient;
         cfg.absorptionBps = absorptionBps;
         cfg.maxPremiumBps = maxPremiumBps;
-        cfg.donateSplitBps = donateSplitBps;
+        cfg.rewardSplitBps = rewardSplitBps;
         cfg.twapWindow = twapWindow;
         emit ConfigUpdated(
-            pool, mode, recipient, absorptionBps, maxPremiumBps, donateSplitBps, twapWindow
+            pool, mode, recipient, absorptionBps, maxPremiumBps, rewardSplitBps, twapWindow
         );
     }
 
@@ -339,11 +372,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         if (amount == 0) revert ZeroAmount();
         if (amount > type(uint128).max - info.held) revert InvalidConfig();
 
-        uint256 before = SafeTransferLib.balanceOf(token, address(this));
-        SafeTransferLib.safeTransferFrom(token, msg.sender, address(this), amount);
-        if (SafeTransferLib.balanceOf(token, address(this)) != before + amount) {
-            revert TransferMismatch();
-        }
+        _pullExact(token, msg.sender, amount);
         info.held += uint128(amount);
         emit Funded(pool, token, msg.sender, amount);
     }
@@ -354,32 +383,18 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         nonReentrant
     {
         _onlyManager(pool);
-        if (to == address(0) || to == address(this)) revert InvalidRecipient();
+        _checkRecipient(to);
         if (amount == 0) revert ZeroAmount();
         TokenInfo storage info = tokenInfos[pool][token];
         if (!info.active) revert UnknownToken();
         if (amount > info.held) revert InsufficientBalance();
         info.held -= uint128(amount);
-        SafeTransferLib.safeTransfer(token, to, amount);
+        _transfer(token, to, amount);
         emit Withdrawn(pool, token, to, amount);
     }
 
-    /// @notice Withdraws any `daoToken` stranded by a reverted `donate()` call. Manager only.
-    function withdrawStrandedDao(address pool, address to, uint256 amount)
-        external
-        nonReentrant
-    {
-        PoolConfig storage cfg = _onlyManager(pool);
-        if (to == address(0) || to == address(this)) revert InvalidRecipient();
-        if (amount == 0) revert ZeroAmount();
-        uint256 avail = strandedDao[pool];
-        if (amount > avail) revert InsufficientBalance();
-        strandedDao[pool] = avail - amount;
-        SafeTransferLib.safeTransfer(cfg.daoToken, to, amount);
-        emit Withdrawn(pool, cfg.daoToken, to, amount);
-    }
-
     /// @notice Explicitly donates `amount` of held revenue `token` into `pool`'s 3-day LP stream.
+    /// Manual manager-only escape hatch (`IndexPool.donate()` charges its protocol donation cut).
     function donateFromBuffer(address pool, address token, uint256 amount)
         external
         nonReentrant
@@ -390,9 +405,9 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         if (!info.active) revert UnknownToken();
         if (amount > info.held) revert InsufficientBalance();
         info.held -= uint128(amount);
-        SafeTransferLib.safeApprove(token, pool, amount);
+        _approve(token, pool, amount);
         IIndexPool(pool).donate(token, amount);
-        SafeTransferLib.safeApprove(token, pool, 0);
+        _approve(token, pool, 0);
         emit DonatedFromBuffer(pool, token, amount);
     }
 
@@ -404,16 +419,110 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
     }
 
     // -------------------------------------------------------------------------
+    // Zero-Fee LP Staking Rewards (`daoToken` Linear Stream)
+    // -------------------------------------------------------------------------
+
+    /// @notice Stakes external LP `IDX` shares for `pool` to earn streamed `daoToken` rewards
+    /// (zero fee, separate from DAO POL so `harvestLpFees` never touches external LP shares).
+    function stakeLp(address pool, uint256 shares) external nonReentrant {
+        if (configs[pool].daoToken == address(0)) revert NotConfigured();
+        if (!IIndexPool(pool).started()) revert NotStarted();
+        if (shares == 0) revert ZeroAmount();
+
+        RewardState storage st = rewardStates[pool];
+        if (shares > type(uint128).max - st.totalStaked) revert InvalidConfig();
+
+        _updateReward(pool, msg.sender);
+        _pullExact(pool, msg.sender, shares);
+
+        bool wasEmpty = st.totalStaked == 0;
+        st.totalStaked += uint128(shares);
+        lpStaked[pool][msg.sender] += shares;
+        if (wasEmpty && st.queuedRewards != 0) _startStream(pool, st, st.queuedRewards, 0);
+
+        emit LpStaked(pool, msg.sender, shares);
+    }
+
+    /// @notice Unstakes `shares` of LP `IDX` tokens to `to` while preserving accrued rewards.
+    /// If the last staker leaves mid-stream, unstreamed rewards pause in `queuedRewards`.
+    function unstakeLp(address pool, uint256 shares, address to) external nonReentrant {
+        if (configs[pool].daoToken == address(0)) revert NotConfigured();
+        _checkRecipient(to);
+        if (shares == 0) revert ZeroAmount();
+        _unstakeLp(pool, msg.sender, shares, to);
+    }
+
+    /// @notice Claims all accrued `daoToken` staking rewards for `msg.sender` to `to`.
+    function claimRewards(address pool, address to)
+        external
+        nonReentrant
+        returns (uint256 reward)
+    {
+        address daoTok = configs[pool].daoToken;
+        if (daoTok == address(0)) revert NotConfigured();
+        _checkRecipient(to);
+
+        _updateReward(pool, msg.sender);
+        reward = userRewards[pool][msg.sender];
+        if (reward == 0) revert ZeroAmount();
+        userRewards[pool][msg.sender] = 0;
+
+        _transfer(daoTok, to, reward);
+        emit RewardsClaimed(pool, msg.sender, to, reward);
+    }
+
+    /// @notice Unstakes 100% of `msg.sender`'s LP shares and claims all pending `daoToken` rewards.
+    function exitLp(address pool, address to)
+        external
+        nonReentrant
+        returns (uint256 shares, uint256 reward)
+    {
+        address daoTok = configs[pool].daoToken;
+        if (daoTok == address(0)) revert NotConfigured();
+        _checkRecipient(to);
+
+        shares = lpStaked[pool][msg.sender];
+        if (shares == 0) revert InsufficientBalance();
+        _unstakeLp(pool, msg.sender, shares, to);
+
+        reward = userRewards[pool][msg.sender];
+        if (reward != 0) {
+            userRewards[pool][msg.sender] = 0;
+            _transfer(daoTok, to, reward);
+            emit RewardsClaimed(pool, msg.sender, to, reward);
+        }
+    }
+
+    /// @notice Permissionlessly funds `pool`'s LP staking reward stream with `amount` of `daoToken`
+    /// (zero fee). Streams linearly over `rewardDuration` (or queues if no LPs are staked yet).
+    function fundRewards(address pool, uint256 amount) external nonReentrant {
+        address daoTok = configs[pool].daoToken;
+        if (daoTok == address(0)) revert NotConfigured();
+        if (amount == 0) revert ZeroAmount();
+        _pullExact(daoTok, msg.sender, amount);
+        _notifyReward(pool, amount);
+    }
+
+    /// @notice Updates the linear streaming window for subsequent reward notifications. Manager only.
+    function setRewardDuration(address pool, uint64 duration) external nonReentrant {
+        _onlyManager(pool);
+        if (duration < MIN_REWARD_DURATION || duration > MAX_REWARD_DURATION) {
+            revert InvalidConfig();
+        }
+        rewardStates[pool].rewardDuration = duration;
+        emit RewardDurationSet(pool, duration);
+    }
+
+    // -------------------------------------------------------------------------
     // Optional Self-Funding POL (LP-Fee Harvest)
     // -------------------------------------------------------------------------
 
     /// @notice Stakes `pool` LP shares (IDX) owned by the DAO so accumulated LP swap fees
     /// (`growthIndex` growth) can be harvested to automatically refill multi-currency buyback
-    /// buffers and retire the harvested `daoToken` slice without reducing principal value.
-    /// @dev Manager only. Disallowed in `Mode.DONATE_TO_POOL` to prevent circular 30% cuts.
+    /// buffers and route the harvested `daoToken` slice to `recipient` (or LP staking rewards in
+    /// `Mode.STAKE_REWARDS`) without reducing principal value.
     function stakeShares(address pool, uint256 shares) external nonReentrant {
         PoolConfig memory cfg = _onlyManager(pool);
-        if (cfg.mode == Mode.DONATE_TO_POOL) revert InvalidConfig();
         if (!IIndexPool(pool).started()) revert NotStarted();
         if (shares == 0) revert ZeroAmount();
 
@@ -421,11 +530,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         if (stake.stakedShares != 0) _harvestLpFees(pool, cfg, 0, false);
         if (shares > type(uint128).max - stake.stakedShares) revert InvalidConfig();
 
-        uint256 before = SafeTransferLib.balanceOf(pool, address(this));
-        SafeTransferLib.safeTransferFrom(pool, msg.sender, address(this), shares);
-        if (SafeTransferLib.balanceOf(pool, address(this)) != before + shares) {
-            revert TransferMismatch();
-        }
+        _pullExact(pool, msg.sender, shares);
 
         uint128 nextTotal = stake.stakedShares + uint128(shares);
         stake.stakedShares = nextTotal;
@@ -437,7 +542,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
     /// or `growthIndex()`, so unlocked principal POL can never be trapped. Manager only.
     function unstakeShares(address pool, address to, uint256 shares) external nonReentrant {
         _onlyManager(pool);
-        if (to == address(0) || to == address(this)) revert InvalidRecipient();
+        _checkRecipient(to);
         if (shares == 0) revert ZeroAmount();
 
         StakeState storage stake = stakes[pool];
@@ -448,7 +553,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         stake.stakedShares = remaining;
         if (remaining == 0) stake.lastGrowthIndex = 0;
 
-        SafeTransferLib.safeTransfer(pool, to, shares);
+        _transfer(pool, to, shares);
         emit SharesUnstaked(pool, to, shares, remaining);
     }
 
@@ -479,9 +584,8 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         external
         nonReentrant
     {
-        PoolConfig storage cfg = _onlyManager(pool);
+        _onlyManager(pool);
         if (enabled) {
-            if (cfg.mode == Mode.DONATE_TO_POOL) revert InvalidConfig();
             if (minHarvestBps == 0 || minHarvestBps > BPS) revert InvalidConfig();
         } else if (minHarvestBps > BPS) {
             revert InvalidConfig();
@@ -494,11 +598,11 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
 
     /// @notice Permissionlessly harvests accrued LP swap fees from `pool`'s staked IDX shares,
     /// preserving principal value (`remainingShares * growthIndex >= stakedShares * lastGrowth`).
-    /// Non-DAO fee slices refill `pool`'s buyback buffers; the `daoToken` slice goes to `recipient`.
+    /// Non-DAO fee slices refill `pool`'s buyback buffers; the `daoToken` slice streams to LP
+    /// stakers in `Mode.STAKE_REWARDS` or goes to `recipient` otherwise.
     function harvestLpFees(address pool) external nonReentrant returns (uint256 sharesBurned) {
         PoolConfig memory cfg = configs[pool];
         if (cfg.daoToken == address(0)) revert NotConfigured();
-        if (cfg.mode == Mode.DONATE_TO_POOL) revert InvalidConfig();
         return _harvestLpFees(pool, cfg, MIN_HARVEST_BPS, false);
     }
 
@@ -594,7 +698,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint256 spotNow = _spotPrice(
             balDaoNow, cfg.daoWeight, cfg.daoScale, balPayNow, payInfo.weight, payInfo.scale
         );
-        uint256 ewmaCap = payInfo.ewmaPriceWad.fullMulDiv(cfg.maxPremiumBps, BPS);
+        uint256 ewmaCap = _mulDiv(payInfo.ewmaPriceWad, cfg.maxPremiumBps, BPS);
         uint256 pCap = preSpot < ewmaCap ? preSpot : ewmaCap;
         if (spotNow >= pCap) return (0, 0);
 
@@ -623,6 +727,21 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         return stakes[pool];
     }
 
+    function rewardStateOf(address pool) external view returns (RewardState memory) {
+        return rewardStates[pool];
+    }
+
+    function lpStakedOf(address pool, address user) external view returns (uint256) {
+        return lpStaked[pool][user];
+    }
+
+    /// @notice Total claimable `daoToken` staking rewards currently earned by `user` on `pool`.
+    function earnedRewards(address pool, address user) external view returns (uint256) {
+        uint256 rps = _rewardPerShare(rewardStates[pool]);
+        return userRewards[pool][user]
+            + _mulDiv(lpStaked[pool][user], rps - userRewardPerSharePaid[pool][user], RAY);
+    }
+
     /// @notice Number of staked IDX shares currently harvestable via `harvestLpFees(pool)`.
     function harvestableShares(address pool) external view returns (uint256) {
         StakeState storage stake = stakes[pool];
@@ -630,8 +749,8 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint256 lastGrowth = stake.lastGrowthIndex;
         if (staked == 0 || lastGrowth == 0) return 0;
         uint256 nowGrowth = IIndexPool(pool).growthIndex();
-        if (nowGrowth < lastGrowth.fullMulDivUp(BPS + MIN_HARVEST_BPS, BPS)) return 0;
-        uint256 keep = staked.fullMulDivUp(lastGrowth, nowGrowth);
+        if (nowGrowth < _mulDivUp(lastGrowth, BPS + MIN_HARVEST_BPS, BPS)) return 0;
+        uint256 keep = _mulDivUp(staked, lastGrowth, nowGrowth);
         return keep < staked ? staked - keep : 0;
     }
 
@@ -694,11 +813,10 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
             info.ewmaPriceWad = spot;
             return;
         }
-        uint256 next =
-            prev.fullMulDiv(window - weight, window) + spot.fullMulDiv(weight, window);
+        uint256 next = _mulDiv(prev, window - weight, window) + _mulDiv(spot, weight, window);
         // Asymmetric upward clamp: a single pumped block after a quiet period can raise EWMA by
         // at most MAX_UP_STEP_BPS, while crashes lower EWMA smoothly without delay.
-        uint256 maxUp = prev.fullMulDiv(BPS + MAX_UP_STEP_BPS, BPS);
+        uint256 maxUp = _mulDiv(prev, BPS + MAX_UP_STEP_BPS, BPS);
         if (next > maxUp) next = maxUp;
         info.ewmaPriceWad = next;
     }
@@ -736,7 +854,7 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
             uint256 balTok = bals[i];
             if (balTok == 0) continue;
             // Dimensionless score: spendable share of this token's pool balance.
-            uint256 score = tokAvail.fullMulDiv(WAD, balTok);
+            uint256 score = _mulDiv(tokAvail, WAD, balTok);
             if (score > bestScore) {
                 bestScore = score;
                 chosen = tok;
@@ -763,6 +881,8 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
 
     /// @dev Solves for conservative `payToken` spend moving spot price up by `absorptionBps` of the
     /// gap toward `pCap`, guaranteed never to overshoot `pCap` or 25% of pool balance.
+    /// Uses the Bernoulli-derived lower bound `e*x / (1 + (1-e)*x) <= (1+x)^e - 1` for all
+    /// `x > 0, 0 < e < 1`, avoiding `powWad` tables while guaranteeing post-swap spot <= `pCap`.
     function _computeSpend(
         PoolConfig memory cfg,
         TokenInfo storage payInfo,
@@ -771,20 +891,19 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint256 pCap,
         uint256 avail
     ) internal view returns (uint256 spend) {
-        uint256 ratio = pCap.fullMulDiv(WAD, spotNow);
-        if (ratio <= WAD) return 0;
-        if (ratio > 4 * WAD) ratio = 4 * WAD;
+        if (pCap <= spotNow) return 0;
+        uint256 xWad = _mulDiv(pCap - spotNow, WAD, spotNow);
+        if (xWad > 3 * WAD) xWad = 3 * WAD;
 
-        uint256 exp = uint256(cfg.daoWeight)
-            .fullMulDiv(WAD, uint256(cfg.daoWeight) + uint256(payInfo.weight));
-        uint256 target = uint256(FixedPointMathLib.powWad(int256(ratio), int256(exp)));
-        if (target <= WAD + POW_MARGIN) return 0;
-        target -= POW_MARGIN;
+        uint256 wSum = uint256(cfg.daoWeight) + uint256(payInfo.weight);
+        uint256 eWad = _mulDiv(cfg.daoWeight, WAD, wSum);
+        uint256 denom = WAD + _mulDiv(WAD - eWad, xWad, WAD);
+        uint256 fracWad = _mulDiv(eWad, xWad, denom);
 
-        uint256 maxNet = balPayNow.fullMulDiv(target - WAD, WAD);
-        spend = maxNet.fullMulDiv(cfg.absorptionBps, BPS);
+        uint256 maxNet = _mulDiv(balPayNow, fracWad, WAD);
+        spend = _mulDiv(maxNet, cfg.absorptionBps, BPS);
 
-        uint256 poolCap = balPayNow.fullMulDiv(MAX_SWAP_SHARE_BPS, BPS);
+        uint256 poolCap = _mulDiv(balPayNow, MAX_SWAP_SHARE_BPS, BPS);
         if (spend > poolCap) spend = poolCap;
         if (spend > avail) spend = avail;
         if (spend * payInfo.scale < MIN_TRADE) return 0;
@@ -797,8 +916,8 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint256 spend,
         uint256 pCap
     ) internal view returns (uint256) {
-        uint256 netWad = spend.fullMulDiv(WAD - cfg.swapFee, WAD) * payInfo.scale;
-        return netWad.fullMulDiv(WAD, pCap) / cfg.daoScale;
+        uint256 netWad = _mulDiv(spend, WAD - cfg.swapFee, WAD) * payInfo.scale;
+        return _mulDiv(netWad, WAD, pCap) / cfg.daoScale;
     }
 
     function _executeBuyback(
@@ -810,10 +929,10 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         uint64 today
     ) internal {
         TokenInfo storage payInfo = tokenInfos[pool][payToken];
-        bool needsSelf = cfg.mode == Mode.DONATE_TO_POOL || cfg.donateSplitBps != 0;
+        bool needsSelf = cfg.mode == Mode.STAKE_REWARDS || cfg.rewardSplitBps != 0;
         address swapTo = needsSelf ? address(this) : cfg.recipient;
 
-        SafeTransferLib.safeApprove(payToken, pool, spend);
+        _approve(payToken, pool, spend);
         try IIndexPool(pool)
             .swap(
                 payToken, cfg.daoToken, spend, true, minDaoOut, swapTo, block.timestamp
@@ -828,10 +947,10 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
                 payInfo.spentToday = uint128(spend);
             }
 
-            uint256 donated = _routeBoughtDao(pool, cfg, daoBought, needsSelf);
-            emit DipAbsorbed(pool, payToken, spend, daoBought, donated);
+            uint256 rewarded = _routeBoughtDao(pool, cfg, daoBought, needsSelf);
+            emit DipAbsorbed(pool, payToken, spend, daoBought, rewarded);
         } catch {
-            SafeTransferLib.safeApprove(payToken, pool, 0);
+            _approve(payToken, pool, 0);
         }
     }
 
@@ -840,36 +959,109 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         PoolConfig memory cfg,
         uint256 daoBought,
         bool needsSelf
-    ) internal returns (uint256 donated) {
+    ) internal returns (uint256 rewarded) {
         if (!needsSelf || daoBought == 0) return 0;
 
-        uint256 toDonate = cfg.mode == Mode.DONATE_TO_POOL
+        rewarded = cfg.mode == Mode.STAKE_REWARDS
             ? daoBought
-            : daoBought.fullMulDiv(cfg.donateSplitBps, BPS);
+            : _mulDiv(daoBought, cfg.rewardSplitBps, BPS);
+        if (rewarded != 0) _notifyReward(pool, rewarded);
 
-        if (toDonate != 0) {
-            SafeTransferLib.safeApprove(cfg.daoToken, pool, toDonate);
-            try IIndexPool(pool).donate(cfg.daoToken, toDonate) {
-                donated = toDonate;
-            } catch {
-                SafeTransferLib.safeApprove(cfg.daoToken, pool, 0);
-            }
-        }
-
-        uint256 remaining = daoBought - donated;
+        uint256 remaining = daoBought - rewarded;
         if (remaining != 0) {
-            if (cfg.mode == Mode.DONATE_TO_POOL) {
-                strandedDao[pool] += remaining;
-            } else {
-                SafeTransferLib.safeTransfer(cfg.daoToken, cfg.recipient, remaining);
-            }
+            _transfer(cfg.daoToken, cfg.recipient, remaining);
         }
+    }
+
+    function _unstakeLp(address pool, address user, uint256 shares, address to) internal {
+        uint256 bal = lpStaked[pool][user];
+        if (shares > bal) revert InsufficientBalance();
+
+        _updateReward(pool, user);
+
+        RewardState storage st = rewardStates[pool];
+        lpStaked[pool][user] = bal - shares;
+        uint128 nextTotal = st.totalStaked - uint128(shares);
+        st.totalStaked = nextTotal;
+        if (nextTotal == 0) _pauseStreamIntoQueue(st);
+
+        _transfer(pool, to, shares);
+        emit LpUnstaked(pool, user, to, shares);
+    }
+
+    function _updateReward(address pool, address account) internal {
+        RewardState storage st = rewardStates[pool];
+        uint256 rps = _rewardPerShare(st);
+        st.rewardPerShareStored = rps;
+        st.lastUpdateTime = _lastTimeRewardApplicable(st);
+        if (account != address(0)) {
+            uint256 delta = rps - userRewardPerSharePaid[pool][account];
+            userRewards[pool][account] += _mulDiv(lpStaked[pool][account], delta, RAY);
+            userRewardPerSharePaid[pool][account] = rps;
+        }
+    }
+
+    function _notifyReward(address pool, uint256 amount) internal {
+        _updateReward(pool, address(0));
+        RewardState storage st = rewardStates[pool];
+        uint256 leftover;
+        if (block.timestamp < st.periodFinish) {
+            leftover =
+                _mulDiv(uint256(st.periodFinish - block.timestamp), st.rewardRateScaled, RAY);
+        }
+        uint256 total = amount + leftover + st.queuedRewards;
+        if (st.totalStaked == 0) {
+            st.queuedRewards = total;
+            st.rewardRateScaled = 0;
+            st.periodFinish = 0;
+            st.lastUpdateTime = uint64(block.timestamp);
+            emit RewardsNotified(pool, amount, 0);
+            return;
+        }
+        _startStream(pool, st, total, amount);
+    }
+
+    function _startStream(address pool, RewardState storage st, uint256 total, uint256 notified)
+        internal
+    {
+        st.queuedRewards = 0;
+        uint256 dur = st.rewardDuration;
+        st.rewardRateScaled = _mulDiv(total, RAY, dur);
+        st.lastUpdateTime = uint64(block.timestamp);
+        uint64 finish = uint64(block.timestamp) + uint64(dur);
+        st.periodFinish = finish;
+        emit RewardsNotified(pool, notified, finish);
+    }
+
+    function _pauseStreamIntoQueue(RewardState storage st) internal {
+        if (block.timestamp < st.periodFinish) {
+            uint256 leftover =
+                _mulDiv(uint256(st.periodFinish - block.timestamp), st.rewardRateScaled, RAY);
+            st.queuedRewards += leftover;
+        }
+        st.rewardRateScaled = 0;
+        st.periodFinish = 0;
+        st.lastUpdateTime = uint64(block.timestamp);
+    }
+
+    function _lastTimeRewardApplicable(RewardState storage st) internal view returns (uint64) {
+        uint64 finish = st.periodFinish;
+        return uint64(block.timestamp) < finish ? uint64(block.timestamp) : finish;
+    }
+
+    function _rewardPerShare(RewardState storage st) internal view returns (uint256) {
+        uint256 total = st.totalStaked;
+        if (total == 0) return st.rewardPerShareStored;
+        uint64 lastApp = _lastTimeRewardApplicable(st);
+        if (lastApp <= st.lastUpdateTime) return st.rewardPerShareStored;
+        uint256 dt = uint256(lastApp - st.lastUpdateTime);
+        return st.rewardPerShareStored + _mulDiv(dt, st.rewardRateScaled, total);
     }
 
     function _maybeAutoHarvest(address pool, PoolConfig memory cfg) internal {
         StakeState storage stake = stakes[pool];
         if (!stake.autoHarvest || stake.stakedShares == 0) return;
-        if (cfg.mode == Mode.DONATE_TO_POOL || gasleft() < AUTO_HARVEST_MIN_GAS) return;
+        if (gasleft() < AUTO_HARVEST_MIN_GAS) return;
         _harvestLpFees(pool, cfg, stake.minHarvestBps, true);
     }
 
@@ -884,16 +1076,16 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
 
         uint256 nowGrowth = IIndexPool(pool).growthIndex();
         if (nowGrowth <= lastGrowth) return 0;
-        if (minBps != 0 && nowGrowth < lastGrowth.fullMulDivUp(BPS + minBps, BPS)) return 0;
+        if (minBps != 0 && nowGrowth < _mulDivUp(lastGrowth, BPS + minBps, BPS)) return 0;
 
-        uint256 keep = staked.fullMulDivUp(lastGrowth, nowGrowth);
+        uint256 keep = _mulDivUp(staked, lastGrowth, nowGrowth);
         if (keep >= staked) return 0;
         sharesBurned = staked - keep;
 
         uint256 count = cfg.tokenCount;
         uint256[] memory beforeBals = new uint256[](count);
         for (uint256 i; i < count; i++) {
-            beforeBals[i] = SafeTransferLib.balanceOf(poolTokens[pool][i], address(this));
+            beforeBals[i] = _balanceOf(poolTokens[pool][i]);
         }
 
         uint256[] memory zeros = new uint256[](count);
@@ -922,11 +1114,15 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         address daoTok = cfg.daoToken;
         for (uint256 i; i < count; i++) {
             address tok = poolTokens[pool][i];
-            uint256 got = SafeTransferLib.balanceOf(tok, address(this)) - beforeBals[i];
+            uint256 got = _balanceOf(tok) - beforeBals[i];
             if (got == 0) continue;
             if (tok == daoTok) {
                 daoRetired = got;
-                SafeTransferLib.safeTransfer(tok, cfg.recipient, got);
+                if (cfg.mode == Mode.STAKE_REWARDS) {
+                    _notifyReward(pool, got);
+                } else {
+                    _transfer(tok, cfg.recipient, got);
+                }
             } else {
                 TokenInfo storage info = tokenInfos[pool][tok];
                 uint256 room = type(uint128).max - info.held;
@@ -934,7 +1130,9 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
                     info.held += uint128(got);
                 } else {
                     info.held = type(uint128).max;
-                    SafeTransferLib.safeTransfer(tok, cfg.recipient, got - room);
+                    address overflowTo =
+                        cfg.recipient != address(0) ? cfg.recipient : cfg.manager;
+                    _transfer(tok, overflowTo, got - room);
                 }
             }
         }
@@ -952,8 +1150,8 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
     ) internal pure returns (uint256) {
         uint256 balDaoWad = balDao * daoScale;
         uint256 balOtherWad = balOther * otherScale;
-        uint256 scaledNum = balOtherWad.fullMulDiv(daoWeight, otherWeight);
-        return scaledNum.fullMulDiv(WAD, balDaoWad);
+        uint256 scaledNum = _mulDiv(balOtherWad, daoWeight, otherWeight);
+        return _mulDiv(scaledNum, WAD, balDaoWad);
     }
 
     function _onlyManager(address pool) internal view returns (PoolConfig storage cfg) {
@@ -967,19 +1165,45 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransien
         address recipient,
         uint16 absorptionBps,
         uint16 maxPremiumBps,
-        uint16 donateSplitBps,
+        uint16 rewardSplitBps,
         uint32 twapWindow
     ) internal view {
-        if (mode != Mode.DONATE_TO_POOL) {
-            if (recipient == address(0) || recipient == address(this)) {
-                revert InvalidRecipient();
-            }
-        }
+        if (mode != Mode.STAKE_REWARDS) _checkRecipient(recipient);
         if (absorptionBps == 0 || absorptionBps > BPS) revert InvalidConfig();
         if (maxPremiumBps == 0 || maxPremiumBps > BPS) revert InvalidConfig();
-        if (donateSplitBps > BPS) revert InvalidConfig();
+        if (rewardSplitBps > BPS) revert InvalidConfig();
         if (twapWindow < MIN_TWAP_WINDOW || twapWindow > MAX_TWAP_WINDOW) {
             revert InvalidConfig();
         }
+    }
+
+    function _checkRecipient(address to) internal view {
+        if (to == address(0) || to == address(this)) revert InvalidRecipient();
+    }
+
+    function _pullExact(address token, address from, uint256 amount) internal {
+        uint256 before = _balanceOf(token);
+        SafeTransferLib.safeTransferFrom(token, from, address(this), amount);
+        if (_balanceOf(token) != before + amount) revert TransferMismatch();
+    }
+
+    function _transfer(address token, address to, uint256 amount) internal {
+        SafeTransferLib.safeTransfer(token, to, amount);
+    }
+
+    function _approve(address token, address spender, uint256 amount) internal {
+        SafeTransferLib.safeApprove(token, spender, amount);
+    }
+
+    function _balanceOf(address token) internal view returns (uint256) {
+        return SafeTransferLib.balanceOf(token, address(this));
+    }
+
+    function _mulDiv(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return FixedPointMathLib.fullMulDiv(x, y, d);
+    }
+
+    function _mulDivUp(uint256 x, uint256 y, uint256 d) internal pure returns (uint256) {
+        return FixedPointMathLib.fullMulDivUp(x, y, d);
     }
 }

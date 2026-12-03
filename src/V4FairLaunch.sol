@@ -2,7 +2,6 @@
 pragma solidity 0.8.30;
 
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
-import { ReentrancyGuardTransient } from "solady/utils/ReentrancyGuardTransient.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { DaoTreasuryHook } from "./DaoTreasuryHook.sol";
 import { IV4PostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol";
@@ -26,7 +25,7 @@ import {
 ///      configured treasury/fee recipient.
 ///   5. If the launch misses its liquidity target by `deadline`, returns 100% of `newToken` to the
 ///      creator and opens exact 1:1 `refund()` in the original quote asset (ERC-20 or native ETH).
-contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
+contract V4FairLaunch is IV4UnlockCallback {
     using FixedPointMathLib for uint256;
 
     enum LaunchState {
@@ -167,8 +166,10 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
     mapping(uint256 id => mapping(address buyer => uint256)) public contributed;
 
     bytes32 internal transient expectedCallback;
+    bool internal transient _locked;
 
     error ZeroAddress();
+    error Reentrancy();
     error UnknownLaunch();
     error InvalidConfig();
     error InvalidState();
@@ -241,8 +242,15 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         protocol = protocol_;
     }
 
-    function _useTransientReentrancyGuardOnlyOnMainnet() internal pure override returns (bool) {
-        return false;
+    modifier nonReentrant() {
+        _lock();
+        _;
+        _locked = false;
+    }
+
+    function _lock() internal {
+        if (_locked) revert Reentrancy();
+        _locked = true;
     }
 
     receive() external payable {
@@ -425,7 +433,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         amount = purchasedNew[launchId][msg.sender];
         if (amount == 0) revert NothingToClaim();
         purchasedNew[launchId][msg.sender] = 0;
-        SafeTransferLib.safeTransfer(cfg.newToken, msg.sender, amount);
+        _transfer(cfg.newToken, msg.sender, amount);
         emit Claimed(launchId, msg.sender, amount);
     }
 
@@ -453,7 +461,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         }
 
         uint256 totalNew = uint256(cfg.saleAllocation) + cfg.lpReserve;
-        SafeTransferLib.safeTransfer(cfg.newToken, cfg.creator, totalNew);
+        _transfer(cfg.newToken, cfg.creator, totalNew);
         emit LaunchExpired(launchId, totalNew);
     }
 
@@ -697,9 +705,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         uint256 unusedNew = availNew - actualNew;
         cfg.remainingSale = 0;
         if (unusedNew != 0) {
-            SafeTransferLib.safeTransfer(
-                cfg.newToken, cfg.burnUnsold ? DEAD : cfg.creator, unusedNew
-            );
+            _transfer(cfg.newToken, cfg.burnUnsold ? DEAD : cfg.creator, unusedNew);
         }
 
         // Route remaining raised quote split + buy fees (protocol cut + buffer / treasury).
@@ -832,21 +838,30 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
         DaoTreasuryHook daoHook = DaoTreasuryHook(cfg.linkedDaoHook);
         address indexPool = cfg.linkedIndexPool;
         if (daoHook.tokenInfoOf(indexPool, currency).active) {
-            SafeTransferLib.safeApprove(currency, address(daoHook), amount);
+            _approve(currency, address(daoHook), amount);
             try daoHook.fund(indexPool, currency, amount) {
                 return;
             } catch {
-                SafeTransferLib.safeApprove(currency, address(daoHook), 0);
+                _approve(currency, address(daoHook), 0);
             }
         }
 
         DaoTreasuryHook.PoolConfig memory pcfg = daoHook.configOf(indexPool);
-        if (currency == pcfg.daoToken && pcfg.mode != DaoTreasuryHook.Mode.DONATE_TO_POOL) {
-            SafeTransferLib.safeTransfer(currency, pcfg.recipient, amount);
-            return;
+        if (currency == pcfg.daoToken) {
+            if (pcfg.mode == DaoTreasuryHook.Mode.STAKE_REWARDS) {
+                _approve(currency, address(daoHook), amount);
+                try daoHook.fundRewards(indexPool, amount) {
+                    return;
+                } catch {
+                    _approve(currency, address(daoHook), 0);
+                }
+            } else {
+                _transfer(currency, pcfg.recipient, amount);
+                return;
+            }
         }
 
-        SafeTransferLib.safeTransfer(currency, cfg.treasuryRecipient, amount);
+        _transfer(currency, cfg.treasuryRecipient, amount);
     }
 
     function _validateParams(V4LaunchParams calldata p) internal view {
@@ -1016,7 +1031,7 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
             return;
         }
         poolManager.sync(currency);
-        SafeTransferLib.safeTransfer(currency, address(poolManager), amount);
+        _transfer(currency, address(poolManager), amount);
         if (poolManager.settle() != amount) revert TransferMismatch();
     }
 
@@ -1036,7 +1051,15 @@ contract V4FairLaunch is IV4UnlockCallback, ReentrancyGuardTransient {
 
     function _sendAsset(address currency, address to, uint256 amount) internal {
         if (currency == address(0)) SafeTransferLib.safeTransferETH(to, amount);
-        else SafeTransferLib.safeTransfer(currency, to, amount);
+        else _transfer(currency, to, amount);
+    }
+
+    function _transfer(address token, address to, uint256 amount) internal {
+        SafeTransferLib.safeTransfer(token, to, amount);
+    }
+
+    function _approve(address token, address spender, uint256 amount) internal {
+        SafeTransferLib.safeApprove(token, spender, amount);
     }
 
     function _balance(address currency) internal view returns (uint256) {
