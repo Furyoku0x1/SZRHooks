@@ -217,6 +217,14 @@ contract DaoTreasuryHookTest is Test {
     // Core Buyback & Multi-Currency Fallback Tests
     // -------------------------------------------------------------------------
 
+    function testHookCallsFlagsEnabledForBothSides() public view {
+        assertEq(
+            hook.indexHookCalls(), 0, "DaoTreasuryHook requests both beforeSwap and afterSwap"
+        );
+        assertTrue(pool.callsBefore(), "IndexPool calls beforeSwap");
+        assertTrue(pool.callsAfter(), "IndexPool calls afterSwap");
+    }
+
     function testWarmupBlocksEarlyBuyback() public {
         _fundHook(address(pool), weth, 10e18);
 

@@ -4,7 +4,7 @@ pragma solidity 0.8.30;
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuardTransient } from "solady/utils/ReentrancyGuardTransient.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IIndexHook } from "./interfaces/IIndexHook.sol";
+import { IIndexHook, IIndexHookCalls } from "./interfaces/IIndexHook.sol";
 import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IIndexPool.sol";
 
 /// @notice Multi-currency DAO treasury & dip-buyback hook for SZR `IndexPool`s.
@@ -18,7 +18,7 @@ import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IInd
 /// strictly at `min(preSwapPrice, ewmaPrice * maxPremiumBps)` so single-tx sandwiches cannot force
 /// inflated buybacks. Never reverts `Blocked()`: all swap-time failures fail silently so user
 /// swaps always execute.
-contract DaoTreasuryHook is IIndexHook, ReentrancyGuardTransient {
+contract DaoTreasuryHook is IIndexHook, IIndexHookCalls, ReentrancyGuardTransient {
     using FixedPointMathLib for uint256;
 
     enum Mode {
@@ -505,6 +505,13 @@ contract DaoTreasuryHook is IIndexHook, ReentrancyGuardTransient {
     // -------------------------------------------------------------------------
     // IIndexHook Callbacks
     // -------------------------------------------------------------------------
+
+    /// @inheritdoc IIndexHookCalls
+    /// @dev Requires both `beforeSwap` (pre-block EWMA checkpoint + pre-swap snapshot) and
+    /// `afterSwap` (LP-fee auto-harvest + dip buyback).
+    function indexHookCalls() external pure returns (uint256) {
+        return 0;
+    }
 
     /// @inheritdoc IIndexHook
     function beforeSwap(address, address tokenIn, address tokenOut) external {

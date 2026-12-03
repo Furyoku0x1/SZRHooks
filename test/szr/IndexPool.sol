@@ -5,7 +5,7 @@ import { ERC20 } from "solady/tokens/ERC20.sol";
 import { FixedPointMathLib } from "solady/utils/FixedPointMathLib.sol";
 import { ReentrancyGuard } from "solady/utils/ReentrancyGuard.sol";
 import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
-import { IIndexHook } from "../../src/interfaces/IIndexHook.sol";
+import { IIndexHook, IIndexHookCalls } from "../../src/interfaces/IIndexHook.sol";
 import { IndexMath } from "./IndexMath.sol";
 
 interface IIndexToken {
@@ -91,6 +91,9 @@ contract IndexPool is ERC20, ReentrancyGuard {
     /// Gas a hook call needs on top of what the hook is given: the call itself and what
     /// runs between the gas check and the call.
     uint256 public constant HOOK_CALL_GAS = 10_000;
+    /// Gas given to a hook's optional `indexHookCalls()` probe in the constructor, so a slow
+    /// or hostile hook cannot inflate pool creation.
+    uint256 public constant CALLS_GAS = 30_000;
     /// Holds the locked first shares; nobody can spend from it.
     address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
 
@@ -99,6 +102,8 @@ contract IndexPool is ERC20, ReentrancyGuard {
     address public immutable hook;
     uint256 public immutable hookGas;
     bool public immutable hookApproved;
+    bool public immutable callsBefore;
+    bool public immutable callsAfter;
     address public immutable creator;
 
     bool public started;
@@ -190,11 +195,25 @@ contract IndexPool is ERC20, ReentrancyGuard {
             total += weights_[index];
         }
         if (total != 1e18) revert WeightsNotWhole();
+        bool before;
+        bool after_;
         // A hook that is given no gas could never run, and one given more than the cap could
         // not be called twice inside Robinhood Chain's 32M transaction limit.
         if (hook_ != address(0)) {
             if (hookGas_ == 0) revert InvalidHookGas();
             if (hookGas_ > MAX_HOOK_GAS) revert InvalidHookGas();
+            uint256 mode;
+            bytes4 selector = IIndexHookCalls.indexHookCalls.selector;
+            // Any missing, failing, over-gas or non-word answer keeps both calls, so a
+            // misbehaving hook can neither block creation nor skip a call by accident.
+            assembly ("memory-safe") {
+                mstore(0, selector)
+                if staticcall(CALLS_GAS, hook_, 0, 4, 0, 32) {
+                    if eq(returndatasize(), 32) { mode := mload(0) }
+                }
+            }
+            before = mode != 2;
+            after_ = mode != 1;
         }
         tokenName = name_;
         tokenSymbol = symbol_;
@@ -203,6 +222,8 @@ contract IndexPool is ERC20, ReentrancyGuard {
         hook = hook_;
         hookGas = hook_ == address(0) ? 0 : hookGas_;
         hookApproved = hook_ != address(0) && hookApproved_;
+        callsBefore = before;
+        callsAfter = after_;
         creator = creator_;
     }
 
@@ -342,19 +363,23 @@ contract IndexPool is ERC20, ReentrancyGuard {
         if (recipient == address(this)) revert InvalidRecipient();
         Order memory order = Order(tokenIn, tokenOut, amount, exactIn, limit, recipient);
         if (msg.sender == hook) return _swap(order, swapFee);
-        bool hooked = hook != address(0);
         uint256 callGas = hookGas * 64 / 63 + HOOK_CALL_GAS;
-        if (hooked) {
-            // Both hook calls and the swap must be affordable before the first is made, so
-            // a caller can never send just enough to run the swap but starve a hook call.
-            if (gasleft() < 2 * callGas + SWAP_GAS) revert InsufficientGas();
+        if (hook != address(0)) {
+            // Every hook call and the swap must be affordable up front, so a caller can never
+            // send just enough to run the swap but starve a hook call.
+            uint256 needed = SWAP_GAS;
+            if (callsBefore) needed += callGas;
+            if (callsAfter) needed += callGas;
+            if (gasleft() < needed) revert InsufficientGas();
+        }
+        if (callsBefore) {
             bytes memory before =
                 abi.encodeCall(IIndexHook.beforeSwap, (msg.sender, tokenIn, tokenOut));
             // Only an approved hook may refuse a swap, and only before it is priced.
             if (_callHook(before, hookApproved)) revert HookBlocked();
         }
         (amountIn, amountOut) = _swap(order, swapFee);
-        if (hooked) {
+        if (callsAfter) {
             if (gasleft() < callGas) revert InsufficientGas();
             // `afterSwap` can never block: the swap has already been made.
             _callHook(

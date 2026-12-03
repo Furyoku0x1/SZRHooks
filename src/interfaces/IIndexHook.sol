@@ -18,3 +18,10 @@ interface IIndexHook {
         uint256 amountOut
     ) external;
 }
+
+/// @notice Optional interface a hook may implement to ask its pools to call it on one side of
+/// a swap only. The pool reads it once, in its constructor.
+interface IIndexHookCalls {
+    /// 1 for `beforeSwap` only, 2 for `afterSwap` only; anything else means both.
+    function indexHookCalls() external view returns (uint256);
+}
