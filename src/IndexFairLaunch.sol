@@ -13,10 +13,11 @@ import { IPostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol"
 /// upfront quote capital:
 ///   1. `createLaunch` deploys an unstarted `IndexPool` wired to the final immutable `postHook`
 ///      (e.g. `DaoTreasuryHook`), escrows 100% `newToken` (`saleAllocation + lpReserve`), and
-///      opens a buy-only virtual-liquidity curve `[P_start, P_grad]` with configurable liquidity
-///      targets, capital splits, imbalance-fee weight steering, and anti-snipe fee decay.
+///      opens a fixed-price sale: every buy pays `quote target / saleAllocation`, and a buyer
+///      may `sell` back at that same price (minus the buy fee already paid) until `deadline`.
+///      Capital splits, imbalance-fee weight steering and anti-snipe fee decay are configurable.
 ///   2. Upon reaching 100% hard-cap (or meeting `minGraduationBps` soft-cap at `deadline`),
-///      graduation atomically calls `IndexPool.start()` at the exact closing curve price (zero
+///      graduation atomically calls `IndexPool.start()` at the sale price (zero
 ///      price jump), splits raised quote tokens per `(lpQuoteBps, bufferQuoteBps,
 ///      treasuryQuoteBps)`, activates `postHook` (including configuring `DaoTreasuryHook`,
 ///      funding day-0 buyback buffers, and locking minted `IDX` POL), and unlocks buyer `claim()`.
@@ -62,12 +63,13 @@ contract IndexFairLaunch {
         uint32 feeDecayDuration;
         uint16 startFeeBps;
         uint16 baseFeeBps;
+        /// Fee on `sell`, taken from the quote paid back and routed like buy fees.
+        uint16 sellFeeBps;
         uint16 maxImbalanceFeeBps;
         uint16 launchpadFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 saleAllocation;
-        uint256 priceMultipleWad;
         uint256 initialShares;
         bytes customInitData;
     }
@@ -112,16 +114,15 @@ contract IndexFairLaunch {
         uint32 feeDecayDuration;
         uint16 startFeeBps;
         uint16 baseFeeBps;
+        /// Fee on `sell`, taken from the quote paid back and routed like buy fees.
+        uint16 sellFeeBps;
         uint16 maxImbalanceFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 saleAllocation;
         uint128 lpReserve;
         uint128 remainingSale;
-        uint128 virtualU;
-        uint128 virtualS;
         uint256 progressU;
-        uint256 invariantL2;
         uint256 initialShares;
     }
 
@@ -153,8 +154,6 @@ contract IndexFairLaunch {
     address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
     uint64 public constant PERMANENT_LOCK = type(uint64).max;
 
-    uint256 public constant MIN_PRICE_MULTIPLE = 1.25e18;
-    uint256 public constant MAX_PRICE_MULTIPLE = 100e18;
     uint256 public constant MIN_LP_QUOTE_BPS = 5000;
     uint256 public constant MAX_START_FEE_BPS = 5000;
     uint256 public constant MAX_BASE_FEE_BPS = 500;
@@ -164,6 +163,9 @@ contract IndexFairLaunch {
     uint256 public constant PROTOCOL_FEE_BPS = 1500;
     uint256 public constant MIN_START_SHARES = 1e12;
     uint256 internal constant MIN_BALANCE_WAD = 1e6;
+    /// After `deadline + EXPIRE_GRACE` a launch still `ACTIVE` may always be expired, so a
+    /// graduation that cannot succeed never traps buyers' funds.
+    uint256 public constant EXPIRE_GRACE = 3 days;
 
     IIndexPoolFactory public immutable factory;
     address public immutable protocol;
@@ -226,6 +228,14 @@ contract IndexFairLaunch {
         uint256 launchpadFee,
         uint256 newOut,
         uint256 progressU
+    );
+    event Sold(
+        uint256 indexed launchId,
+        address indexed seller,
+        address indexed quoteToken,
+        uint256 quoteOut,
+        uint256 fee,
+        uint256 newIn
     );
     event Graduated(
         uint256 indexed launchId,
@@ -306,6 +316,7 @@ contract IndexFairLaunch {
         cfg.feeDecayDuration = params.feeDecayDuration;
         cfg.startFeeBps = params.startFeeBps;
         cfg.baseFeeBps = params.baseFeeBps;
+        cfg.sellFeeBps = params.sellFeeBps;
         cfg.maxImbalanceFeeBps = params.maxImbalanceFeeBps;
         cfg.walletCapDuration = params.walletCapDuration;
         cfg.maxBuyPerWallet = params.maxBuyPerWallet;
@@ -336,10 +347,10 @@ contract IndexFairLaunch {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1: Buy-Only 1-Sided Curve
+    // Phase 1: Fixed-Price Sale (buy, and sell back)
     // -------------------------------------------------------------------------
 
-    /// @notice Buys `newToken` along the 1-sided multi-currency curve using any basket `quoteToken`.
+    /// @notice Buys `newToken` at the fixed sale price using any basket `quoteToken`.
     /// Clamps automatically to remaining cap on the final fill and auto-graduates at 100%.
     function buy(
         uint256 launchId,
@@ -370,7 +381,7 @@ contract IndexFairLaunch {
             launchId, beneficiary, quoteToken, grossIn, netIn, fee, lpFee, newOut, cfg.progressU
         );
 
-        if (allFilled) _graduate(launchId, cfg, WAD, true);
+        if (allFilled) _graduate(launchId, cfg, WAD);
     }
 
     function _fillQuoteBuy(
@@ -417,6 +428,49 @@ contract IndexFairLaunch {
         purchasedNew[launchId][beneficiary] = nextPurchased;
     }
 
+    /// @notice Sells escrowed `newToken` back at the sale price while the sale is open: takes
+    /// `quoteAmount` of the caller's own net contribution in `quoteToken` back out and returns
+    /// the `newToken` it bought to the sale. Buy fees are not refunded,
+    /// and `sellFeeBps` of the amount is kept as a fee.
+    function sell(uint256 launchId, address quoteToken, uint256 quoteAmount)
+        external
+        nonReentrant
+        returns (uint256 newIn)
+    {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
+        if (block.timestamp > cfg.deadline) revert Expired();
+        uint8 slot = _quoteSlot[launchId][quoteToken];
+        if (slot == 0) revert UnknownToken();
+
+        // Checked subtraction: a seller can only take out what they put in, in the same token.
+        contributed[launchId][msg.sender][quoteToken] -= quoteAmount;
+        _quotes[launchId][slot - 1].raised -= uint128(quoteAmount);
+
+        (uint256 newU,) = _recomputeProgress(launchId);
+        uint256 rem = cfg.remainingSale;
+        uint256 sale = cfg.saleAllocation;
+        newIn = sale - sale.fullMulDiv(newU, WAD) - rem;
+        uint256 held = purchasedNew[launchId][msg.sender];
+        if (newIn > held) newIn = held;
+        if (newIn == 0) revert ZeroAmount();
+        // What leaves the seller is exactly what returns to the sale.
+        purchasedNew[launchId][msg.sender] = held - newIn;
+        cfg.remainingSale = uint128(rem + newIn);
+        cfg.progressU = newU;
+
+        // The sell fee joins the buy fees, after the launchpad takes its usual rate out of it;
+        // the seller gets the rest of their principal.
+        uint256 fee = quoteAmount * cfg.sellFeeBps / BPS;
+        uint256 lpFee = quoteAmount * cfg.launchpadFeeBps / BPS;
+        if (lpFee > fee) lpFee = fee;
+        QuoteAsset storage qa = _quotes[launchId][slot - 1];
+        qa.accruedFees += uint128(fee - lpFee);
+        qa.launchpadFees += uint128(lpFee);
+        _transfer(quoteToken, msg.sender, quoteAmount - fee);
+        emit Sold(launchId, msg.sender, quoteToken, quoteAmount - fee, fee, newIn);
+    }
+
     // -------------------------------------------------------------------------
     // Phase 2: Graduation, Claims, Expiry & 1:1 Refunds
     // -------------------------------------------------------------------------
@@ -429,7 +483,7 @@ contract IndexFairLaunch {
 
         (uint256 fMinWad, bool allFilled) = _minFillRatio(launchId);
         if (allFilled) {
-            _graduate(launchId, cfg, WAD, true);
+            _graduate(launchId, cfg, WAD);
             return;
         }
         if (block.timestamp <= cfg.deadline) revert SoftCapNotMet();
@@ -438,7 +492,7 @@ contract IndexFairLaunch {
                 || fMinWad < uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
         ) revert SoftCapNotMet();
 
-        _graduate(launchId, cfg, fMinWad, false);
+        _graduate(launchId, cfg, fMinWad);
     }
 
     /// @notice Claims a buyer's escrowed `newToken` allocation after graduation.
@@ -459,12 +513,14 @@ contract IndexFairLaunch {
         if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
         if (block.timestamp <= cfg.deadline) revert NotExpired();
 
-        (uint256 fMinWad, bool allFilled) = _minFillRatio(launchId);
-        if (allFilled) revert SoftCapMet();
-        if (
-            cfg.minGraduationBps != 0
-                && fMinWad >= uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
-        ) revert SoftCapMet();
+        if (block.timestamp <= uint256(cfg.deadline) + EXPIRE_GRACE) {
+            (uint256 fMinWad, bool allFilled) = _minFillRatio(launchId);
+            if (allFilled) revert SoftCapMet();
+            if (
+                cfg.minGraduationBps != 0
+                    && fMinWad >= uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
+            ) revert SoftCapMet();
+        }
 
         cfg.state = LaunchState.EXPIRED;
 
@@ -474,10 +530,11 @@ contract IndexFairLaunch {
             uint256 fees = qs[i].accruedFees;
             if (fees == 0) continue;
             qs[i].accruedFees = 0;
+            // A fee recipient that cannot receive must never block refunds, so a failed fee
+            // payout is skipped (that fee stays here, forfeited) instead of reverting.
             uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
-            if (protoCut != 0) _transfer(qs[i].token, protocol, protoCut);
-            uint256 remFee = fees - protoCut;
-            if (remFee != 0) _transfer(qs[i].token, cfg.treasuryRecipient, remFee);
+            _tryTransfer(qs[i].token, protocol, protoCut);
+            _tryTransfer(qs[i].token, cfg.treasuryRecipient, fees - protoCut);
         }
 
         uint256 totalNew = uint256(cfg.saleAllocation) + uint256(cfg.lpReserve);
@@ -570,12 +627,11 @@ contract IndexFairLaunch {
         return _currentLaunchFeeBps(cfg, _quotes[launchId][slot - 1]) + cfg.launchpadFeeBps;
     }
 
-    /// @notice Current normalized spot price on the 1-sided curve (WAD normalized quote per raw
-    /// `newToken`, scaled by `WAD` for precision).
-    function curveSpotPriceWad(uint256 launchId) external view returns (uint256) {
-        LaunchConfig storage cfg = _loadLaunch(launchId);
-        return (cfg.progressU + cfg.virtualU)
-        .fullMulDiv(WAD, uint256(cfg.remainingSale) + cfg.virtualS);
+    /// @notice The fixed sale price: normalized quote progress (WAD = the whole raise) per raw
+    /// `newToken`, scaled by `WAD`. In quote token `i` one raw `newToken` costs
+    /// `target_i / (quoteWeightWad_i / WAD) / saleAllocation`.
+    function salePriceWad(uint256 launchId) external view returns (uint256) {
+        return WAD.fullMulDiv(WAD, _loadLaunch(launchId).saleAllocation);
     }
 
     // -------------------------------------------------------------------------
@@ -614,17 +670,16 @@ contract IndexFairLaunch {
             revert InvalidConfig();
         }
         if (p.minGraduationBps >= BPS) revert InvalidConfig();
-        if (p.baseFeeBps > MAX_BASE_FEE_BPS || p.startFeeBps > MAX_START_FEE_BPS) {
+        if (
+            p.baseFeeBps > MAX_BASE_FEE_BPS || p.sellFeeBps > MAX_BASE_FEE_BPS
+                || p.startFeeBps > MAX_START_FEE_BPS
+        ) {
             revert InvalidConfig();
         }
         if (p.startFeeBps < p.baseFeeBps || p.maxImbalanceFeeBps > MAX_IMBALANCE_FEE_BPS) {
             revert InvalidConfig();
         }
         if (p.saleAllocation == 0 || p.saleAllocation > type(uint112).max) {
-            revert InvalidConfig();
-        }
-        if (p.priceMultipleWad < MIN_PRICE_MULTIPLE || p.priceMultipleWad > MAX_PRICE_MULTIPLE)
-        {
             revert InvalidConfig();
         }
         if (
@@ -698,26 +753,24 @@ contract IndexFairLaunch {
         }
     }
 
+    /// Every buy pays the same price, `target / saleAllocation`, and the pool opens at it: the
+    /// LP reserve is the `newToken` that prices `lpQuoteBps` of the raise at that same price.
     function _initCurve(LaunchConfig storage cfg, LaunchParams calldata p, uint256 newWeight)
         internal
     {
-        uint256 sqrtR = FixedPointMathLib.sqrt(p.priceMultipleWad * WAD);
-        uint256 vU = WAD.fullMulDiv(WAD, sqrtR - WAD);
-        uint256 vS = uint256(p.saleAllocation).fullMulDiv(vU, WAD);
         uint256 lpRes = uint256(p.saleAllocation)
             .fullMulDiv(p.lpQuoteBps, BPS)
-            .fullMulDiv(newWeight, WAD - newWeight)
-            .fullMulDiv(WAD, sqrtR);
-        if (lpRes < _minPoolStartRaw(p.newToken) || lpRes > type(uint128).max) {
-            revert InvalidConfig();
-        }
+            .fullMulDiv(newWeight, WAD - newWeight);
+        // Checked at the soft cap too, where only that share of the reserve starts the pool.
+        uint256 minLpScale = p.minGraduationBps == 0 ? BPS : p.minGraduationBps;
+        if (
+            lpRes.fullMulDiv(minLpScale, BPS) < _minPoolStartRaw(p.newToken)
+                || lpRes > type(uint128).max
+        ) revert InvalidConfig();
 
         cfg.saleAllocation = p.saleAllocation;
         cfg.remainingSale = p.saleAllocation;
         cfg.lpReserve = uint128(lpRes);
-        cfg.virtualU = uint128(vU);
-        cfg.virtualS = uint128(vS);
-        cfg.invariantL2 = vU * (uint256(p.saleAllocation) + vS);
     }
 
     function _storeDaoConfig(
@@ -842,15 +895,11 @@ contract IndexFairLaunch {
         internal
         returns (uint256 newOut)
     {
+        // Sold so far is the same share of the allocation as the raise is of its target,
+        // rounded down; the last buy takes whatever is left.
         uint256 rem = cfg.remainingSale;
-        if (allFilled) {
-            cfg.progressU = WAD;
-            cfg.remainingSale = 0;
-            return rem;
-        }
-        uint256 denom = newU + cfg.virtualU;
-        uint256 nextPlusSv = (cfg.invariantL2 + denom - 1) / denom;
-        uint256 nextRem = nextPlusSv > cfg.virtualS ? nextPlusSv - cfg.virtualS : 0;
+        uint256 sale = cfg.saleAllocation;
+        uint256 nextRem = allFilled ? 0 : sale - sale.fullMulDiv(newU, WAD);
         if (nextRem > rem) nextRem = rem;
         cfg.progressU = newU;
         cfg.remainingSale = uint128(nextRem);
@@ -861,15 +910,13 @@ contract IndexFairLaunch {
     // Internal Graduation & Post-Hook Activation
     // -------------------------------------------------------------------------
 
-    function _graduate(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad, bool hardCap)
-        internal
-    {
+    function _graduate(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad) internal {
         cfg.state = LaunchState.GRADUATED;
 
         (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal) =
-            _prepareStartAmounts(launchId, cfg, fGrad, hardCap);
+            _prepareStartAmounts(launchId, cfg, fGrad);
 
-        // Start IndexPool at exact target weights and exact closing curve spot price!
+        // Start IndexPool at exact target weights and the sale price.
         uint256 shares =
             cfg.initialShares != 0 ? cfg.initialShares : _defaultShares(minScaledBal);
         address pool = cfg.indexPool;
@@ -893,19 +940,17 @@ contract IndexFairLaunch {
         emit Graduated(launchId, pool, fGrad, lpNew, idxBal);
     }
 
-    function _prepareStartAmounts(
-        uint256 launchId,
-        LaunchConfig storage cfg,
-        uint256 fGrad,
-        bool hardCap
-    ) internal view returns (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal) {
+    function _prepareStartAmounts(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad)
+        internal
+        view
+        returns (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal)
+    {
         amounts = new uint256[](cfg.tokenCount);
         minScaledBal = type(uint256).max;
 
         QuoteAsset[] storage qs = _quotes[launchId];
         for (uint256 i; i < qs.length; i++) {
-            uint256 matched =
-                hardCap ? qs[i].target : uint256(qs[i].target).fullMulDiv(fGrad, WAD);
+            uint256 matched = uint256(qs[i].target).fullMulDiv(fGrad, WAD);
             if (matched > qs[i].raised) matched = qs[i].raised;
             uint256 lpQuote = matched.fullMulDiv(cfg.lpQuoteBps, BPS);
             amounts[qs[i].poolIndex] = lpQuote;
@@ -913,17 +958,8 @@ contract IndexFairLaunch {
             if (scaled < minScaledBal) minScaledBal = scaled;
         }
 
-        uint256 availNew = uint256(cfg.lpReserve) + cfg.remainingSale;
-        if (hardCap) {
-            lpNew = cfg.lpReserve;
-        } else {
-            uint256 lambdaWad = fGrad.fullMulDiv(cfg.lpQuoteBps, BPS);
-            uint256 idealNew = lambdaWad.fullMulDiv(cfg.newWeight, WAD - cfg.newWeight)
-                .fullMulDiv(
-                    uint256(cfg.remainingSale) + cfg.virtualS, cfg.progressU + cfg.virtualU
-                );
-            lpNew = idealNew < availNew ? idealNew : availNew;
-        }
+        // Same price at any fill: the reserve scales with the matched share of the raise.
+        lpNew = uint256(cfg.lpReserve).fullMulDiv(fGrad, WAD);
         amounts[cfg.newIndex] = lpNew;
         uint256 scaledNew = lpNew * (10 ** (18 - IERC20Decimals(cfg.newToken).decimals()));
         if (scaledNew < minScaledBal) minScaledBal = scaledNew;
@@ -1085,6 +1121,12 @@ contract IndexFairLaunch {
 
     function _approve(address token, address spender, uint256 amount) internal {
         SafeTransferLib.safeApprove(token, spender, amount);
+    }
+
+    /// ERC-20 transfer whose failure is ignored instead of bubbled.
+    function _tryTransfer(address token, address to, uint256 amount) internal {
+        (bool ok,) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
+        ok;
     }
 
     function _minPoolStartRaw(address token) internal view returns (uint256) {

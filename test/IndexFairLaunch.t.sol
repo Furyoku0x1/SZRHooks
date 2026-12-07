@@ -175,7 +175,7 @@ contract IndexFairLaunchTest is Test {
             postHook: address(daoHook),
             hookGas: 0,
             postHookMode: IndexFairLaunch.PostHookMode.DAO_TREASURY,
-            deadline: uint64(block.timestamp + 7 days),
+            deadline: uint64(vm.getBlockTimestamp() + 7 days),
             lpUnlockTime: launcher.PERMANENT_LOCK(),
             lpRecipient: daoManager,
             treasuryRecipient: treasury,
@@ -188,12 +188,12 @@ contract IndexFairLaunchTest is Test {
             feeDecayDuration: 0,
             startFeeBps: 100, // 1% buy fee
             baseFeeBps: 100,
+            sellFeeBps: 0,
             maxImbalanceFeeBps: 0,
             launchpadFeeBps: 0,
             walletCapDuration: 0,
             maxBuyPerWallet: 0,
             saleAllocation: 600_000e18,
-            priceMultipleWad: 4e18, // 4x curve ($0.50 -> $2.00)
             initialShares: 1_000_000e18,
             customInitData: ""
         });
@@ -221,14 +221,14 @@ contract IndexFairLaunchTest is Test {
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
         // Team mints ONLY NEW tokens (800,000 NEW) -- ZERO WETH, ZERO USDC, ZERO WBTC!
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
         IndexFairLaunch.LaunchConfig memory lc = launcher.launchOf(id);
-        assertEq(lc.lpReserve, 200_000e18, "exact zero-jump LP reserve");
+        assertEq(lc.lpReserve, 400_000e18, "exact zero-jump LP reserve");
         assertEq(newTok.balanceOf(creator), 0, "creator deposited exact 800k NEW, $0 quote");
         assertFalse(IndexPool(lc.indexPool).started(), "IndexPool unstarted during Phase 1");
 
@@ -236,18 +236,19 @@ contract IndexFairLaunchTest is Test {
         // Overshooting maxQuoteIn auto-clamps cleanly to exact remaining cap!
         vm.prank(alice);
         (uint256 wethGross, uint256 aliceNew) =
-            launcher.buy(id, address(weth), 150e18, 1, alice, block.timestamp);
+            launcher.buy(id, address(weth), 150e18, 1, alice, vm.getBlockTimestamp());
         assertGt(wethGross, 100e18);
         assertLt(wethGross, 102e18, "clamped cleanly to 100 WETH net + 1% fee");
 
         vm.prank(bob);
-        (, uint256 bobNew) = launcher.buy(id, address(usdc), 250_000e6, 1, bob, block.timestamp);
+        (, uint256 bobNew) =
+            launcher.buy(id, address(usdc), 250_000e6, 1, bob, vm.getBlockTimestamp());
 
         // Final buy on WBTC auto-graduates the pool + activates DaoTreasuryHook atomically!
         uint256 gasBefore = gasleft();
         vm.prank(charlie);
         (, uint256 charlieNew) =
-            launcher.buy(id, address(wbtc), 5e8, 1, charlie, block.timestamp);
+            launcher.buy(id, address(wbtc), 5e8, 1, charlie, vm.getBlockTimestamp());
         console2.log(
             "Final closing buy + atomic IndexPool.start + DaoTreasuryHook init gas:",
             gasBefore - gasleft()
@@ -263,9 +264,9 @@ contract IndexFairLaunchTest is Test {
         //    WETH @ $2,000 -> 0.001 WETH (1e15 WAD)
         //    USDC @ $1     -> 2.0 USDC   (2e18 WAD)
         //    WBTC @ $50k   -> 0.00004 WBTC (4e13 WAD)
-        assertApproxEqRel(_spotNewIn(pool, address(weth)), 1e15, 0.0001e18, "0% jump vs WETH");
-        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 2e18, 0.0001e18, "0% jump vs USDC");
-        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 4e13, 0.0001e18, "0% jump vs WBTC");
+        assertApproxEqRel(_spotNewIn(pool, address(weth)), 5e14, 0.0001e18, "0% jump vs WETH");
+        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 1e18, 0.0001e18, "0% jump vs USDC");
+        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 2e13, 0.0001e18, "0% jump vs WBTC");
 
         // 2) DaoTreasuryHook is live: permanently locked POL + pre-funded buffers from buy fees!
         DaoTreasuryHook.StakeState memory st = daoHook.stakeStateOf(address(pool));
@@ -299,11 +300,13 @@ contract IndexFairLaunchTest is Test {
 
         // 4) Live trading: after TWAP warmup, Alice dumps NEW -> WETH and DaoTreasuryHook
         //    automatically buys back NEW using the launch-fee WETH buffer and burns it!
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
         uint256 wethBufBefore = daoHook.tokenInfoOf(address(pool), address(weth)).held;
         vm.startPrank(alice);
         newTok.approve(address(pool), 20_000e18);
-        pool.swap(address(newTok), address(weth), 20_000e18, true, 0, alice, block.timestamp);
+        pool.swap(
+            address(newTok), address(weth), 20_000e18, true, 0, alice, vm.getBlockTimestamp()
+        );
         vm.stopPrank();
 
         assertLt(
@@ -328,28 +331,28 @@ contract IndexFairLaunchTest is Test {
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
         // 75% of 200k = 150k lpReserve -> 750k total NEW!
-        newTok.mint(creator, 750_000e18);
+        newTok.mint(creator, 900_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 750_000e18);
+        newTok.approve(address(launcher), 900_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
         assertEq(
-            launcher.launchOf(id).lpReserve, 150_000e18, "75% LP reserve matches zero-jump math"
+            launcher.launchOf(id).lpReserve, 300_000e18, "75% LP reserve matches zero-jump math"
         );
 
         vm.prank(alice);
-        launcher.buy(id, address(weth), 100e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 100e18, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        launcher.buy(id, address(usdc), 200_000e6, 1, bob, block.timestamp);
+        launcher.buy(id, address(usdc), 200_000e6, 1, bob, vm.getBlockTimestamp());
         vm.prank(charlie);
-        launcher.buy(id, address(wbtc), 4e8, 1, charlie, block.timestamp);
+        launcher.buy(id, address(wbtc), 4e8, 1, charlie, vm.getBlockTimestamp());
 
         IndexPool pool = IndexPool(launcher.launchOf(id).indexPool);
         // Opening price STILL exact $2.00 / NEW even with 75/15/10 split!
-        assertApproxEqRel(_spotNewIn(pool, address(weth)), 1e15, 0.0001e18);
-        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 2e18, 0.0001e18);
-        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 4e13, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(weth)), 5e14, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 1e18, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 2e13, 0.0001e18);
 
         // Exact 15% buffer + 10% treasury split!
         assertEq(daoHook.tokenInfoOf(address(pool), address(weth)).held, 15e18);
@@ -371,25 +374,25 @@ contract IndexFairLaunchTest is Test {
 
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
         // Fill WETH to 70%, USDC to 60%, WBTC to 55% (f_min = 55% >= 50% soft cap).
         vm.prank(alice);
-        launcher.buy(id, address(weth), 70e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 70e18, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        launcher.buy(id, address(usdc), 120_000e6, 1, bob, block.timestamp);
+        launcher.buy(id, address(usdc), 120_000e6, 1, bob, vm.getBlockTimestamp());
         vm.prank(charlie);
-        launcher.buy(id, address(wbtc), 2.2e8, 1, charlie, block.timestamp);
+        launcher.buy(id, address(wbtc), 2.2e8, 1, charlie, vm.getBlockTimestamp());
 
         // Cannot graduate before deadline when < 100%.
         vm.expectRevert(IndexFairLaunch.SoftCapNotMet.selector);
         launcher.graduate(id);
 
-        uint256 closingCurveSpot = launcher.curveSpotPriceWad(id);
+        uint256 closingCurveSpot = launcher.salePriceWad(id);
 
         // Warp past deadline: expire() must revert SoftCapMet(); graduate() succeeds!
         vm.warp(launcher.launchOf(id).deadline + 1);
@@ -431,20 +434,20 @@ contract IndexFairLaunchTest is Test {
 
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
         // Alice buys with 30 WETH + 40k USDC; Bob buys with 0.4 WBTC (10% < 50% soft cap).
         vm.startPrank(alice);
-        launcher.buy(id, address(weth), 30e18, 1, alice, block.timestamp);
-        launcher.buy(id, address(usdc), 40_000e6, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 30e18, 1, alice, vm.getBlockTimestamp());
+        launcher.buy(id, address(usdc), 40_000e6, 1, alice, vm.getBlockTimestamp());
         vm.stopPrank();
 
         vm.prank(bob);
-        launcher.buy(id, address(wbtc), 0.4e8, 1, bob, block.timestamp);
+        launcher.buy(id, address(wbtc), 0.4e8, 1, bob, vm.getBlockTimestamp());
 
         uint256 aliceNetWeth = launcher.contributed(id, alice, address(weth));
         uint256 aliceNetUsdc = launcher.contributed(id, alice, address(usdc));
@@ -461,7 +464,7 @@ contract IndexFairLaunchTest is Test {
         launcher.expire(id);
 
         // Creator reclaimed 100% of NEW; buy fees settled to protocol (15%) + treasury (85%).
-        assertEq(newTok.balanceOf(creator), 800_000e18, "creator reclaimed 100% of NEW");
+        assertEq(newTok.balanceOf(creator), 1_000_000e18, "creator reclaimed 100% of NEW");
         assertGt(weth.balanceOf(protocol), 0);
         assertGt(weth.balanceOf(treasury), 0);
 
@@ -501,9 +504,9 @@ contract IndexFairLaunchTest is Test {
 
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
@@ -511,14 +514,14 @@ contract IndexFairLaunchTest is Test {
         assertEq(launcher.currentBuyFeeBps(id, address(weth)), 2000);
         vm.prank(alice);
         vm.expectRevert(IndexFairLaunch.WalletCapExceeded.selector);
-        launcher.buy(id, address(weth), 50e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 50e18, 1, alice, vm.getBlockTimestamp());
 
         // Smaller buy under wallet cap succeeds.
         vm.prank(alice);
-        launcher.buy(id, address(weth), 10e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 10e18, 1, alice, vm.getBlockTimestamp());
 
         // At t=5 min: fee decayed halfway (1025 bps) + wallet cap lifted!
-        vm.warp(block.timestamp + 5 minutes);
+        vm.warp(vm.getBlockTimestamp() + 5 minutes);
         assertEq(
             launcher.currentBuyFeeBps(id, address(wbtc)), 1025, "lagging WBTC has 0 imbalance"
         );
@@ -529,10 +532,10 @@ contract IndexFairLaunchTest is Test {
         );
 
         // At t=10 min: sniper decay finished (50 bps on lagging WBTC), wallet cap lifted.
-        vm.warp(block.timestamp + 5 minutes);
+        vm.warp(vm.getBlockTimestamp() + 5 minutes);
         assertEq(launcher.currentBuyFeeBps(id, address(wbtc)), 50);
         vm.prank(alice);
-        launcher.buy(id, address(wbtc), 2e8, 1, alice, block.timestamp);
+        launcher.buy(id, address(wbtc), 2e8, 1, alice, vm.getBlockTimestamp());
     }
 
     function testCustomPostHookCallbackAndTimeLockedStandaloneLp() public {
@@ -544,24 +547,24 @@ contract IndexFairLaunchTest is Test {
         IndexFairLaunch.LaunchParams memory params = _baseLaunchParams(tokens, weights, targets);
         params.postHook = address(customHook);
         params.postHookMode = IndexFairLaunch.PostHookMode.CUSTOM_CALLBACK;
-        uint64 unlockAt = uint64(block.timestamp + 30 days);
+        uint64 unlockAt = uint64(vm.getBlockTimestamp() + 30 days);
         params.lpUnlockTime = unlockAt;
         params.customInitData = abi.encode(uint256(42));
 
         IndexFairLaunch.DaoPostConfig memory emptyDao;
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, emptyDao);
         vm.stopPrank();
 
         vm.prank(alice);
-        launcher.buy(id, address(weth), 110e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 110e18, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        launcher.buy(id, address(usdc), 210_000e6, 1, bob, block.timestamp);
+        launcher.buy(id, address(usdc), 210_000e6, 1, bob, vm.getBlockTimestamp());
         vm.prank(charlie);
-        launcher.buy(id, address(wbtc), 4.5e8, 1, charlie, block.timestamp);
+        launcher.buy(id, address(wbtc), 4.5e8, 1, charlie, vm.getBlockTimestamp());
 
         address pool = launcher.launchOf(id).indexPool;
         assertEq(customHook.graduatedPool(), pool, "custom post-hook callback fired");
@@ -615,9 +618,9 @@ contract IndexFairLaunchTest is Test {
         params.startFeeBps = 100;
         params.baseFeeBps = 100;
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
@@ -627,7 +630,7 @@ contract IndexFairLaunchTest is Test {
 
         // Partial buy on WETH: 40 WETH gross -> 39 WETH net, 0.4 WETH launch fee, 0.6 WETH launchpad fee.
         vm.prank(alice);
-        launcher.buy(id, address(weth), 40e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 40e18, 1, alice, vm.getBlockTimestamp());
         assertEq(launcher.contributed(id, alice, address(weth)), 39e18);
 
         // Unauthorized caller cannot claim launchpad fees.
@@ -647,17 +650,17 @@ contract IndexFairLaunchTest is Test {
 
         // Finish filling all 3 quote assets -> auto-graduates with 0% price jump!
         vm.prank(alice);
-        launcher.buy(id, address(weth), 80e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 80e18, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        launcher.buy(id, address(usdc), 220_000e6, 1, bob, block.timestamp);
+        launcher.buy(id, address(usdc), 220_000e6, 1, bob, vm.getBlockTimestamp());
         vm.prank(charlie);
-        launcher.buy(id, address(wbtc), 5e8, 1, charlie, block.timestamp);
+        launcher.buy(id, address(wbtc), 5e8, 1, charlie, vm.getBlockTimestamp());
 
         IndexPool pool = IndexPool(launcher.launchOf(id).indexPool);
         assertTrue(pool.started(), "graduated cleanly");
-        assertApproxEqRel(_spotNewIn(pool, address(weth)), 1e15, 0.0001e18);
-        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 2e18, 0.0001e18);
-        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 4e13, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(weth)), 5e14, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(usdc)), 1e18, 0.0001e18);
+        assertApproxEqRel(_spotNewIn(pool, address(wbtc)), 2e13, 0.0001e18);
 
         // Protocol cut is strictly 15% of launch fees (NOT launchpad fees!).
         // Total net WETH = 100e18 at 2.5% total fee -> gross = 100 / 0.975 ~= 102.5641 WETH,
@@ -693,9 +696,9 @@ contract IndexFairLaunchTest is Test {
         params.launchpadFeeBps = 200; // 2% launchpad-only fee
         IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
 
-        newTok.mint(creator, 800_000e18);
+        newTok.mint(creator, 1_000_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(launcher), 800_000e18);
+        newTok.approve(address(launcher), 1_000_000e18);
         uint256 id = launcher.createLaunch(params, daoCfg);
         vm.stopPrank();
 
@@ -703,7 +706,7 @@ contract IndexFairLaunchTest is Test {
 
         // Alice buys with 50 WETH -> 49 WETH net principal, 1 WETH launchpad fee, 0 launch fee.
         vm.prank(alice);
-        launcher.buy(id, address(weth), 50e18, 1, alice, block.timestamp);
+        launcher.buy(id, address(weth), 50e18, 1, alice, vm.getBlockTimestamp());
         assertEq(launcher.contributed(id, alice, address(weth)), 49e18);
 
         // Expire: protocol gets 0, alice gets 49 WETH back, launchpad claims exact 1 WETH.
@@ -753,7 +756,6 @@ contract IndexFairLaunchTest is Test {
             params.treasuryQuoteBps = 0;
             params.launchpadRecipient = launchpadFeeBps == 0 ? address(0) : launchpad;
             params.launchpadFeeBps = launchpadFeeBps;
-            params.priceMultipleWad = multWad;
             params.minGraduationBps = 0; // force expiry path since all 3 buys < 100%
 
             IndexFairLaunch.DaoPostConfig memory daoCfg = _defaultDaoPost(tokens);
@@ -766,11 +768,14 @@ contract IndexFairLaunchTest is Test {
         }
 
         vm.prank(alice);
-        (, uint256 aOut) = launcher.buy(id, address(weth), aWeth, 1, alice, block.timestamp);
+        (, uint256 aOut) =
+            launcher.buy(id, address(weth), aWeth, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        (, uint256 bOut) = launcher.buy(id, address(usdc), bUsdc, 1, bob, block.timestamp);
+        (, uint256 bOut) =
+            launcher.buy(id, address(usdc), bUsdc, 1, bob, vm.getBlockTimestamp());
         vm.prank(charlie);
-        (, uint256 cOut) = launcher.buy(id, address(wbtc), cWbtc, 1, charlie, block.timestamp);
+        (, uint256 cOut) =
+            launcher.buy(id, address(wbtc), cWbtc, 1, charlie, vm.getBlockTimestamp());
 
         IndexFairLaunch.LaunchConfig memory lc = launcher.launchOf(id);
         assertEq(aOut + bOut + cOut, lc.saleAllocation - lc.remainingSale, "exact sold NEW");

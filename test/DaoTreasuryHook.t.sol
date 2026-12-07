@@ -115,7 +115,7 @@ contract DaoTreasuryHookTest is Test {
             MockToken(tokens[i]).mint(creator, startAmounts[i]);
             MockToken(tokens[i]).approve(address(pool), startAmounts[i]);
         }
-        pool.start(startAmounts, 1_000_000e18, block.timestamp);
+        pool.start(startAmounts, 1_000_000e18, vm.getBlockTimestamp());
 
         hook.configurePool(
             address(pool),
@@ -229,9 +229,11 @@ contract DaoTreasuryHookTest is Test {
         _fundHook(address(pool), weth, 10e18);
 
         // Before TWAP_WINDOW has elapsed, no buyback should execute.
-        vm.warp(block.timestamp + TWAP_WINDOW - 1);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW - 1);
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 20_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 20_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         assertEq(dao.balanceOf(BURN), 0, "no buyback before warmup");
         assertEq(hook.tokenInfoOf(address(pool), address(weth)).held, 10e18);
@@ -239,14 +241,16 @@ contract DaoTreasuryHookTest is Test {
 
     function testDirectCurrencyDipBuybackAndBurn() public {
         _fundHook(address(pool), weth, 20e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 preSpot = _spotIn(address(weth));
         uint256 burnBefore = dao.balanceOf(BURN);
 
         uint256 gasBefore = gasleft();
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         uint256 gasUsed = gasBefore - gasleft();
         console2.log("Sell DAO->WETH + direct WETH dip buyback gas:", gasUsed);
 
@@ -266,13 +270,15 @@ contract DaoTreasuryHookTest is Test {
         // WBTC held: 0.1 WBTC = 2.5% of 4 WBTC pool balance.
         _fundHook(address(pool), usdc, 20_000e6);
         _fundHook(address(pool), wbtc, 0.1e8);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 preSpotUsdc = _spotIn(address(usdc));
 
         // Trader dumps DAO -> WETH! Even though hook holds 0 WETH, DAO dropped vs USDC too.
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         uint256 usdcSpent = 20_000e6 - hook.tokenInfoOf(address(pool), address(usdc)).held;
         uint256 wbtcSpent = 0.1e8 - hook.tokenInfoOf(address(pool), address(wbtc)).held;
@@ -313,13 +319,15 @@ contract DaoTreasuryHookTest is Test {
             TWAP_WINDOW
         );
         _fundHook(address(pool), weth, 20e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 owedBefore = pool.owed(address(dao));
         uint256 hookDaoBefore = dao.balanceOf(address(hook));
 
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         uint256 boughtDao = dao.balanceOf(address(hook)) - hookDaoBefore;
         assertGt(boughtDao, 0, "bought DAO held in hook for LP stakers");
@@ -335,7 +343,7 @@ contract DaoTreasuryHookTest is Test {
         assertEq(hook.earnedRewards(address(pool), lp2), 0, "anti-JIT: 0 instant drop");
 
         // After full 3-day stream: LP1 gets 75%, LP2 gets 25% of 100% of boughtDao!
-        vm.warp(block.timestamp + 3 days);
+        vm.warp(vm.getBlockTimestamp() + 3 days);
         vm.prank(lp1);
         uint256 r1 = hook.claimRewards(address(pool), lp1);
         vm.prank(lp2);
@@ -368,10 +376,12 @@ contract DaoTreasuryHookTest is Test {
             TWAP_WINDOW
         );
         _fundHook(address(pool), usdc, 40_000e6);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         vm.prank(trader);
-        pool.swap(address(dao), address(usdc), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(usdc), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         uint256 toTreasury = dao.balanceOf(daoTreasury);
         uint256 toStakers = dao.balanceOf(address(hook));
@@ -379,7 +389,7 @@ contract DaoTreasuryHookTest is Test {
         assertGt(toStakers, 0, "25% streams to LP stakers");
         assertApproxEqRel(toStakers, toTreasury / 3, 0.0001e18, "exact 25/75 split with 0% cut");
 
-        vm.warp(block.timestamp + 3 days);
+        vm.warp(vm.getBlockTimestamp() + 3 days);
         vm.prank(lp1);
         uint256 claimed = hook.claimRewards(address(pool), lp1);
         assertApproxEqAbs(claimed, toStakers, 10, "LP1 claims full 25% slice");
@@ -393,42 +403,52 @@ contract DaoTreasuryHookTest is Test {
         vm.prank(daoManager);
         hook.setTokenBudget(address(pool), address(weth), 4e18, 6e18);
         _fundHook(address(pool), weth, 30e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         // First sell: capped at maxPerSwap = 4 WETH.
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(hook.tokenInfoOf(address(pool), address(weth)).spentToday, 4e18);
 
         // Second sell same day: capped at remaining daily budget = 2 WETH.
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 30_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 30_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(hook.tokenInfoOf(address(pool), address(weth)).spentToday, 6e18);
         assertEq(hook.availableBudget(address(pool), address(weth)), 0);
 
         // Third sell same day: 0 spent (daily budget exhausted).
         uint256 heldBefore = hook.tokenInfoOf(address(pool), address(weth)).held;
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 10_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 10_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(hook.tokenInfoOf(address(pool), address(weth)).held, heldBefore);
 
         // Next day: daily budget resets!
-        vm.warp(block.timestamp + 1 days);
+        vm.warp(vm.getBlockTimestamp() + 1 days);
         assertEq(hook.availableBudget(address(pool), address(weth)), 4e18);
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 30_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 30_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertLt(hook.tokenInfoOf(address(pool), address(weth)).held, heldBefore);
     }
 
     function testPausedSkipsBuybacksAndManagerWithdraws() public {
         _fundHook(address(pool), weth, 10e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         vm.prank(daoManager);
         hook.setPaused(address(pool), true);
 
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(dao.balanceOf(BURN), 0, "paused hook skips buyback");
 
         uint256 before = weth.balanceOf(daoTreasury);
@@ -473,19 +493,22 @@ contract DaoTreasuryHookTest is Test {
 
     function testSameTransactionSandwichCannotForceInflatedBuyback() public {
         _fundHook(address(pool), weth, 50e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 wethStart = weth.balanceOf(attacker);
         uint256 daoStart = dao.balanceOf(attacker);
 
         // Step 1: Attacker pumps DAO price UP by buying DAO with 25 WETH (25% of pool WETH).
         vm.startPrank(attacker);
-        (, uint256 daoBought) =
-            pool.swap(address(weth), address(dao), 25e18, true, 0, attacker, block.timestamp);
+        (, uint256 daoBought) = pool.swap(
+            address(weth), address(dao), 25e18, true, 0, attacker, vm.getBlockTimestamp()
+        );
 
         // Step 2: Attacker sells a small slice of DAO (5,000 DAO) to try to trigger buyback
         // at the pumped price (~+60% above EWMA!).
-        pool.swap(address(dao), address(weth), 5_000e18, true, 0, attacker, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 5_000e18, true, 0, attacker, vm.getBlockTimestamp()
+        );
 
         // Hook MUST NOT buy because post-sell spot is still way above pre-pump EWMA!
         assertEq(dao.balanceOf(BURN), 0, "sandwich must not trigger buyback above EWMA");
@@ -499,7 +522,7 @@ contract DaoTreasuryHookTest is Test {
             true,
             0,
             attacker,
-            block.timestamp
+            vm.getBlockTimestamp()
         );
         vm.stopPrank();
 
@@ -510,18 +533,20 @@ contract DaoTreasuryHookTest is Test {
 
     function testQuietPeriodPumpClampedByMaxUpStep() public {
         _fundHook(address(pool), weth, 50e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 ewmaBefore = hook.tokenInfoOf(address(pool), address(weth)).ewmaPriceWad;
 
         // Attacker pumps DAO price +60% in block N.
         vm.prank(attacker);
-        pool.swap(address(weth), address(dao), 25e18, true, 0, attacker, block.timestamp);
+        pool.swap(address(weth), address(dao), 25e18, true, 0, attacker, vm.getBlockTimestamp());
 
         // Wait a FULL twapWindow (1 hour) with zero swaps, then trigger a tiny sell in block N+1.
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
         vm.prank(attacker);
-        pool.swap(address(dao), address(weth), 1_000e18, true, 0, attacker, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 1_000e18, true, 0, attacker, vm.getBlockTimestamp()
+        );
 
         uint256 ewmaAfter = hook.tokenInfoOf(address(pool), address(weth)).ewmaPriceWad;
         uint256 maxAllowed = ewmaBefore.fullMulDiv(10_000 + hook.MAX_UP_STEP_BPS(), 10_000);
@@ -545,7 +570,7 @@ contract DaoTreasuryHookTest is Test {
             MockToken(tokens[i]).mint(creator2, startAmounts[i]);
             MockToken(tokens[i]).approve(address(pool2), startAmounts[i]);
         }
-        pool2.start(startAmounts, 1_000_000e18, block.timestamp);
+        pool2.start(startAmounts, 1_000_000e18, vm.getBlockTimestamp());
         hook.configurePool(
             address(pool2),
             DaoTreasuryHook.ConfigParams({
@@ -566,11 +591,13 @@ contract DaoTreasuryHookTest is Test {
         _fundHook(address(pool2), weth, 100e18);
         weth.mint(address(hook), 50e18);
 
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         // Sell on pool1 can spend AT MOST pool1's 2 WETH, never touching pool2 or stray WETH.
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 50_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 50_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         assertEq(hook.tokenInfoOf(address(pool), address(weth)).held, 0);
         assertEq(hook.tokenInfoOf(address(pool2), address(weth)).held, 100e18);
@@ -587,16 +614,20 @@ contract DaoTreasuryHookTest is Test {
 
     function testCrossCurrencySameBlockSandwichCannotMoveOtherAnchor() public {
         _fundHook(address(pool), weth, 50e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 ewmaWethBefore = hook.tokenInfoOf(address(pool), address(weth)).ewmaPriceWad;
 
         // Step 1 (same block): Attacker pumps DAO via USDC -> DAO (moving DAO/WETH up ~+35% too!).
         vm.startPrank(attacker);
-        pool.swap(address(usdc), address(dao), 50_000e6, true, 0, attacker, block.timestamp);
+        pool.swap(
+            address(usdc), address(dao), 50_000e6, true, 0, attacker, vm.getBlockTimestamp()
+        );
 
         // Step 2 (SAME BLOCK): Attacker sells small DAO -> WETH trying to shift WETH's EWMA!
-        pool.swap(address(dao), address(weth), 5_000e18, true, 0, attacker, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 5_000e18, true, 0, attacker, vm.getBlockTimestamp()
+        );
         vm.stopPrank();
 
         // Because all non-DAO anchors checkpointed together on Step 1's pre-block balances,
@@ -639,11 +670,11 @@ contract DaoTreasuryHookTest is Test {
             MockToken(tokens[i]).mint(creator3, startAmounts[i]);
             MockToken(tokens[i]).approve(address(fresh), startAmounts[i]);
         }
-        fresh.start(startAmounts, 1_000_000e18, block.timestamp);
+        fresh.start(startAmounts, 1_000_000e18, vm.getBlockTimestamp());
         vm.stopPrank();
 
         hook.seedAnchors(address(fresh));
-        assertEq(hook.configOf(address(fresh)).initializedAt, uint64(block.timestamp));
+        assertEq(hook.configOf(address(fresh)).initializedAt, uint64(vm.getBlockTimestamp()));
         assertGt(hook.tokenInfoOf(address(fresh), address(weth)).ewmaPriceWad, 0);
         assertGt(hook.tokenInfoOf(address(fresh), address(usdc)).ewmaPriceWad, 0);
         assertGt(hook.tokenInfoOf(address(fresh), address(wbtc)).ewmaPriceWad, 0);
@@ -651,16 +682,17 @@ contract DaoTreasuryHookTest is Test {
 
     function testSilentFallbackWhenPoolAtOutflowLimit() public {
         _fundHook(address(pool), weth, 50e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         // Drain DAO near its 24h 70% outflow floor first by buying DAO.
         vm.prank(trader);
-        pool.swap(address(weth), address(dao), 25e18, true, 0, trader, block.timestamp);
+        pool.swap(address(weth), address(dao), 25e18, true, 0, trader, vm.getBlockTimestamp());
 
         // Even if afterSwap's buyback reverts on IndexPool (e.g. slippage/outflow), user swap passes!
         vm.prank(trader);
-        (uint256 spent, uint256 received) =
-            pool.swap(address(dao), address(weth), 5_000e18, true, 0, trader, block.timestamp);
+        (uint256 spent, uint256 received) = pool.swap(
+            address(dao), address(weth), 5_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(spent, 5_000e18);
         assertGt(received, 0);
         assertEq(weth.allowance(address(hook), address(pool)), 0);
@@ -689,14 +721,14 @@ contract DaoTreasuryHookTest is Test {
             TWAP_WINDOW
         );
         _fundHook(address(pool), weth, 40e18);
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         uint256 preSpot = _spotIn(address(weth));
         uint256 ewma = hook.tokenInfoOf(address(pool), address(weth)).ewmaPriceWad;
         uint256 pCap = preSpot < ewma ? preSpot : ewma;
 
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), sellDao, true, 0, trader, block.timestamp);
+        pool.swap(address(dao), address(weth), sellDao, true, 0, trader, vm.getBlockTimestamp());
 
         uint256 postSpot = _spotIn(address(weth));
         DaoTreasuryHook.TokenInfo memory info = hook.tokenInfoOf(address(pool), address(weth));
@@ -725,8 +757,12 @@ contract DaoTreasuryHookTest is Test {
     function _generateSwapFees(uint256 rounds) internal {
         vm.startPrank(trader);
         for (uint256 i; i < rounds; i++) {
-            pool.swap(address(usdc), address(weth), 40_000e6, true, 0, trader, block.timestamp);
-            pool.swap(address(weth), address(usdc), 20e18, true, 0, trader, block.timestamp);
+            pool.swap(
+                address(usdc), address(weth), 40_000e6, true, 0, trader, vm.getBlockTimestamp()
+            );
+            pool.swap(
+                address(weth), address(usdc), 20e18, true, 0, trader, vm.getBlockTimestamp()
+            );
         }
         vm.stopPrank();
     }
@@ -770,9 +806,11 @@ contract DaoTreasuryHookTest is Test {
         assertEq(wbtc.balanceOf(address(hook)), wbtcHeld);
 
         // Now a DAO sell automatically executes a dip buyback funded 100% by those LP fees!
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 30_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 30_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         assertLt(
             hook.tokenInfoOf(address(pool), address(weth)).held,
@@ -791,11 +829,13 @@ contract DaoTreasuryHookTest is Test {
         vm.prank(daoManager);
         hook.setAutoHarvest(address(pool), true, 5);
 
-        vm.warp(block.timestamp + TWAP_WINDOW);
+        vm.warp(vm.getBlockTimestamp() + TWAP_WINDOW);
 
         // Small DAO sell: growth is < 5 bps -> auto-harvest must NOT trigger.
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 5_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 5_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         assertEq(hook.stakeStateOf(address(pool)).stakedShares, stakeAmt, "below threshold");
         assertEq(dao.balanceOf(BURN), 0, "no harvest and no buffer yet");
 
@@ -808,7 +848,9 @@ contract DaoTreasuryHookTest is Test {
         // Next DAO sell triggers BOTH auto-harvest AND dip buyback in a single swap tx!
         uint256 gasBefore = gasleft();
         vm.prank(trader);
-        pool.swap(address(dao), address(weth), 30_000e18, true, 0, trader, block.timestamp);
+        pool.swap(
+            address(dao), address(weth), 30_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
         uint256 gasUsed = gasBefore - gasleft();
         console2.log("Sell DAO->WETH + auto-harvest LP fees + dip buyback gas:", gasUsed);
 
@@ -897,7 +939,7 @@ contract DaoTreasuryHookTest is Test {
             hook.lpStakedOf(address(pool), lp1), 100_000e18, "harvest never burns LP1 shares"
         );
 
-        vm.warp(block.timestamp + 3 days);
+        vm.warp(vm.getBlockTimestamp() + 3 days);
         vm.prank(lp1);
         uint256 lp1Reward = hook.claimRewards(address(pool), lp1);
         assertGt(lp1Reward, 0, "100% of harvested POL DAO fees streamed to external LP stakers");
@@ -925,7 +967,7 @@ contract DaoTreasuryHookTest is Test {
             MockToken(tokens[i]).mint(creator2, startAmounts[i]);
             MockToken(tokens[i]).approve(address(pool2), startAmounts[i]);
         }
-        pool2.start(startAmounts, 1_000_000e18, block.timestamp);
+        pool2.start(startAmounts, 1_000_000e18, vm.getBlockTimestamp());
         hook.configurePool(
             address(pool2),
             DaoTreasuryHook.ConfigParams({
@@ -974,9 +1016,12 @@ contract DaoTreasuryHookTest is Test {
 
         // Round-trip swaps generate LP swap fees across USDC and WETH.
         vm.startPrank(trader);
-        (, uint256 wethOut) =
-            pool.swap(address(usdc), address(weth), swapUsdc, true, 0, trader, block.timestamp);
-        pool.swap(address(weth), address(usdc), wethOut, true, 0, trader, block.timestamp);
+        (, uint256 wethOut) = pool.swap(
+            address(usdc), address(weth), swapUsdc, true, 0, trader, vm.getBlockTimestamp()
+        );
+        pool.swap(
+            address(weth), address(usdc), wethOut, true, 0, trader, vm.getBlockTimestamp()
+        );
         vm.stopPrank();
 
         hook.harvestLpFees(address(pool));
@@ -1005,7 +1050,7 @@ contract DaoTreasuryHookTest is Test {
     function testTimeLockSharesExtendOnlyAndUnlock() public {
         _stakeFromCreator(pool, daoManager, 400_000e18);
 
-        uint64 lock1 = uint64(block.timestamp + 30 days);
+        uint64 lock1 = uint64(vm.getBlockTimestamp() + 30 days);
         vm.prank(daoManager);
         hook.lockShares(address(pool), lock1);
         assertEq(hook.stakeStateOf(address(pool)).unlockTime, lock1);
@@ -1021,7 +1066,7 @@ contract DaoTreasuryHookTest is Test {
         hook.lockShares(address(pool), lock1 - 1);
 
         // Can extend lock forward.
-        uint64 lock2 = uint64(block.timestamp + 90 days);
+        uint64 lock2 = uint64(vm.getBlockTimestamp() + 90 days);
         vm.prank(daoManager);
         hook.lockShares(address(pool), lock2);
         assertEq(hook.stakeStateOf(address(pool)).unlockTime, lock2);
@@ -1054,14 +1099,14 @@ contract DaoTreasuryHookTest is Test {
         // Cannot re-lock or shorten permanent lock.
         vm.prank(daoManager);
         vm.expectRevert(DaoTreasuryHook.InvalidConfig.selector);
-        hook.lockShares(address(pool), uint64(block.timestamp + 365 days));
+        hook.lockShares(address(pool), uint64(vm.getBlockTimestamp() + 365 days));
 
         // Can still add MORE LP shares to a permanently locked stake.
         _stakeFromCreator(pool, daoManager, 100_000e18);
         assertEq(hook.stakeStateOf(address(pool)).stakedShares, 500_000e18);
 
         // Even 100 years later, unstaking is permanently impossible.
-        vm.warp(block.timestamp + 100 * 365 days);
+        vm.warp(vm.getBlockTimestamp() + 100 * 365 days);
         vm.prank(daoManager);
         vm.expectRevert(DaoTreasuryHook.SharesLocked.selector);
         hook.unstakeShares(address(pool), daoTreasury, 1);
@@ -1102,7 +1147,7 @@ contract DaoTreasuryHookTest is Test {
         assertEq(hook.rewardStateOf(address(pool)).periodFinish, 0);
 
         // Time passes with 0 stakers: queuedRewards stays 100% intact.
-        vm.warp(block.timestamp + 5 days);
+        vm.warp(vm.getBlockTimestamp() + 5 days);
         assertEq(hook.rewardStateOf(address(pool)).queuedRewards, 1_000e18);
 
         // LP1 stakes -> stream starts immediately for 1 day!
@@ -1111,10 +1156,12 @@ contract DaoTreasuryHookTest is Test {
         hook.stakeLp(address(pool), 100_000e18);
         vm.stopPrank();
         assertEq(hook.rewardStateOf(address(pool)).queuedRewards, 0);
-        assertEq(hook.rewardStateOf(address(pool)).periodFinish, block.timestamp + 1 days);
+        assertEq(
+            hook.rewardStateOf(address(pool)).periodFinish, vm.getBlockTimestamp() + 1 days
+        );
 
         // Halfway through (12 hours), LP1 exits completely -> receives ~500 DAO, remaining ~500 pauses!
-        vm.warp(block.timestamp + 12 hours);
+        vm.warp(vm.getBlockTimestamp() + 12 hours);
         vm.prank(lp1);
         (, uint256 r1) = hook.exitLp(address(pool), lp1);
         assertApproxEqRel(r1, 500e18, 0.0001e18, "LP1 gets first half");
@@ -1126,13 +1173,13 @@ contract DaoTreasuryHookTest is Test {
         );
 
         // 10 days later with 0 stakers, LP2 stakes and earns the entire paused ~500 DAO!
-        vm.warp(block.timestamp + 10 days);
+        vm.warp(vm.getBlockTimestamp() + 10 days);
         vm.startPrank(lp2);
         pool.approve(address(hook), 100_000e18);
         hook.stakeLp(address(pool), 100_000e18);
         vm.stopPrank();
 
-        vm.warp(block.timestamp + 1 days);
+        vm.warp(vm.getBlockTimestamp() + 1 days);
         vm.prank(lp2);
         uint256 r2 = hook.claimRewards(address(pool), lp2);
         assertApproxEqRel(r2, 500e18, 0.0001e18, "LP2 earns resumed paused stream");
@@ -1173,7 +1220,7 @@ contract DaoTreasuryHookTest is Test {
         hook.fundRewards(address(pool), reward1);
         vm.stopPrank();
 
-        vm.warp(block.timestamp + dt1);
+        vm.warp(vm.getBlockTimestamp() + dt1);
 
         vm.startPrank(lp2);
         pool.approve(address(hook), stake2);
@@ -1183,7 +1230,7 @@ contract DaoTreasuryHookTest is Test {
         vm.prank(daoManager);
         hook.fundRewards(address(pool), reward2);
 
-        vm.warp(block.timestamp + dt2 + 3 days);
+        vm.warp(vm.getBlockTimestamp() + dt2 + 3 days);
 
         vm.prank(lp1);
         (uint256 s1, uint256 r1) = hook.exitLp(address(pool), lp1);

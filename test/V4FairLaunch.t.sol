@@ -8,7 +8,7 @@ import { DaoTreasuryHook } from "../src/DaoTreasuryHook.sol";
 import { V4FairLaunch } from "../src/V4FairLaunch.sol";
 import { IIndexPoolFactory } from "../src/interfaces/IIndexPool.sol";
 import { IV4PostLaunchInitializer } from "../src/interfaces/IPostLaunchInitializer.sol";
-import { V4PoolKey } from "../src/interfaces/IV4PoolManager.sol";
+import { IPermit2, IV4PositionManager, V4PoolKey } from "../src/interfaces/IV4PoolManager.sol";
 import { IndexPool } from "./szr/IndexPool.sol";
 import { IndexPoolFactory } from "./szr/IndexPoolFactory.sol";
 import { MockLiquidity, MockToken } from "./DaoTreasuryHook.t.sol";
@@ -98,7 +98,9 @@ contract V4FairLaunchTest is Test {
 
         weth = new MockWETH();
         v4pm = new MockV4PoolManager();
-        v4Launcher = new V4FairLaunch(v4pm, weth, protocol);
+        v4Launcher = new V4FairLaunch(
+            v4pm, weth, protocol, IV4PositionManager(address(0)), IPermit2(address(0))
+        );
         // Deploy MockV4PostLaunchHook at an address with lowest 2 bits == 00 (no delta flags).
         customV4Hook = new MockV4PostLaunchHook();
         if (uint160(address(customV4Hook)) & 3 != 0) {
@@ -123,7 +125,7 @@ contract V4FairLaunchTest is Test {
             else MockToken(toks[i]).mint(creator, amts[i]);
             ERC20(toks[i]).approve(address(indexPool), amts[i]);
         }
-        indexPool.start(amts, 1_000_000e18, block.timestamp);
+        indexPool.start(amts, 1_000_000e18, vm.getBlockTimestamp());
         daoHook.configurePool(
             address(indexPool),
             DaoTreasuryHook.ConfigParams({
@@ -194,9 +196,10 @@ contract V4FairLaunchTest is Test {
             callHookInit: true,
             hookInitData: abi.encode("v4-hook-live", uint256(777)),
             graduationHookData: "",
-            deadline: uint64(block.timestamp + 7 days),
+            deadline: uint64(vm.getBlockTimestamp() + 7 days),
             lpUnlockTime: v4Launcher.PERMANENT_LOCK(),
             lpOwner: daoManager,
+            lpLocker: address(0),
             treasuryRecipient: treasury,
             launchpadRecipient: address(0),
             linkedDaoHook: address(daoHook),
@@ -209,12 +212,12 @@ contract V4FairLaunchTest is Test {
             feeDecayDuration: 0,
             startFeeBps: 100, // 1% buy fee
             baseFeeBps: 100,
+            sellFeeBps: 0,
             launchpadFeeBps: 0,
             walletCapDuration: 0,
             maxBuyPerWallet: 0,
             quoteTarget: 100 ether,
-            saleAllocation: 200_000e18,
-            priceMultipleWad: 4e18 // 4x curve
+            saleAllocation: 200_000e18
         });
     }
 
@@ -227,24 +230,24 @@ contract V4FairLaunchTest is Test {
     {
         V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
         // lpReserve = 0.8 * 200_000 / sqrt(4) = 80_000 NEW -> total 280_000 NEW.
-        newTok.mint(creator, 280_000e18);
+        newTok.mint(creator, 360_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 280_000e18);
+        newTok.approve(address(v4Launcher), 360_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
-        assertEq(v4Launcher.launchOf(id).lpReserve, 80_000e18);
+        assertEq(v4Launcher.launchOf(id).lpReserve, 160_000e18);
 
         // Alice buys with 60 ETH (59.4 ETH net + 0.6 ETH fee).
         vm.prank(alice);
         (, uint256 aliceNew) =
-            v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, alice, block.timestamp);
+            v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, alice, vm.getBlockTimestamp());
 
         // Bob sends 60 ETH (over-sized -> clamped to exact 40.6 ETH net + fee, excess refunded!).
         uint256 bobEthBefore = bob.balance;
         vm.prank(bob);
         (uint256 bobGross, uint256 bobNew) =
-            v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, bob, block.timestamp);
+            v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, bob, vm.getBlockTimestamp());
         assertEq(bobEthBefore - bob.balance, bobGross, "excess ETH refunded cleanly");
         assertLt(bobGross, 42 ether);
 
@@ -259,7 +262,7 @@ contract V4FairLaunchTest is Test {
         assertTrue(v4pm.initialized(pid), "v4 pool initialized");
         uint256 impliedNewPerEth =
             uint256(lc.gradSqrtPriceX96).fullMulDiv(lc.gradSqrtPriceX96, Q96) * WAD / Q96;
-        assertApproxEqRel(impliedNewPerEth, 1000e18, 0.0001e18, "exact 0% price jump on v4");
+        assertApproxEqRel(impliedNewPerEth, 2000e18, 0.0001e18, "exact 0% price jump on v4");
 
         // 2) Custom Uniswap v4 Hook activated atomically!
         assertTrue(customV4Hook.activated(), "custom v4 hook initialized atomically");
@@ -278,10 +281,10 @@ contract V4FairLaunchTest is Test {
         assertGt(protocol.balance, 0, "15% buy fee cut to protocol");
 
         // 4) Permanently locked v4 LP can NEVER be removed — even 100 years later!
-        vm.warp(block.timestamp + 100 * 365 days);
+        vm.warp(vm.getBlockTimestamp() + 100 * 365 days);
         vm.prank(daoManager);
         vm.expectRevert(V4FairLaunch.LpLocked.selector);
-        v4Launcher.removeUnlockedLiquidity(id, 1, 0, 0, daoManager, block.timestamp, "");
+        v4Launcher.removeUnlockedLiquidity(id, 1, 0, 0, daoManager, vm.getBlockTimestamp(), "");
 
         // 5) Ongoing Uniswap v4 swap fees flow permissionlessly into DaoTreasuryHook + BURN!
         _verifyV4FeeCollection(id);
@@ -340,34 +343,33 @@ contract V4FairLaunchTest is Test {
         p.startFeeBps = 0;
         p.baseFeeBps = 0;
         p.quoteTarget = 200_000e6; // $200k USDC
-        p.saleAllocation = 200_000e18; // avg $1 -> grad $2 / NEW
-        p.priceMultipleWad = 4e18;
+        p.saleAllocation = 200_000e18; // fixed $1.00 / NEW
 
         // lpReserve = 200k / 2 = 100k NEW -> 100k NEW + 200k USDC => $2.00 / NEW!
-        newTok.mint(creator, 300_000e18);
+        newTok.mint(creator, 400_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 300_000e18);
+        newTok.approve(address(v4Launcher), 400_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
         vm.prank(alice);
-        v4Launcher.buy(id, 200_000e6, 1, alice, block.timestamp);
+        v4Launcher.buy(id, 200_000e6, 1, alice, vm.getBlockTimestamp());
 
         V4FairLaunch.V4LaunchConfig memory lc = v4Launcher.launchOf(id);
         assertEq(uint256(lc.state), uint256(V4FairLaunch.LaunchState.GRADUATED));
 
         // Check price implied by sqrtPriceX96 across 6-dec USDC & 18-dec NEW:
-        // Raw ratio = 200_000e6 / 100_000e18 = 2e-12 (if NEW is token0) or 5e11 (if USDC is token0).
+        // Fixed $1.00 sale price: raw ratio = 200_000e6 / 200_000e18.
         if (lc.key.currency0 == address(usdc)) {
             uint256 rawNewPerRawUsdc =
                 uint256(lc.gradSqrtPriceX96).fullMulDiv(lc.gradSqrtPriceX96, Q96) / Q96;
-            // 1 raw USDC (1e-6 $) buys 0.5e-6 NEW = 5e11 raw NEW!
-            assertApproxEqRel(rawNewPerRawUsdc, 5e11, 0.0001e18);
+            // 1 raw USDC buys 1e12 raw NEW.
+            assertApproxEqRel(rawNewPerRawUsdc, 1e12, 0.0001e18);
         } else {
             uint256 rawUsdcPerNewWad =
                 uint256(lc.gradSqrtPriceX96).fullMulDiv(lc.gradSqrtPriceX96, Q96) * WAD / Q96;
-            // 1e18 raw NEW = 2e6 raw USDC -> raw ratio * 1e18 = 2e6!
-            assertApproxEqRel(rawUsdcPerNewWad, 2e6, 0.0001e18);
+            // 1e18 raw NEW = 1e6 raw USDC.
+            assertApproxEqRel(rawUsdcPerNewWad, 1e6, 0.0001e18);
         }
 
         vm.prank(alice);
@@ -386,20 +388,20 @@ contract V4FairLaunchTest is Test {
         p.bufferQuoteBps = 0;
         p.treasuryQuoteBps = 0;
         p.minGraduationBps = 5000; // 50% soft-cap
-        uint64 unlock1 = uint64(block.timestamp + 30 days);
+        uint64 unlock1 = uint64(vm.getBlockTimestamp() + 30 days);
         p.lpUnlockTime = unlock1;
         p.startFeeBps = 0;
         p.baseFeeBps = 0;
 
-        newTok.mint(creator, 300_000e18);
+        newTok.mint(creator, 400_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 300_000e18);
+        newTok.approve(address(v4Launcher), 400_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
         // Fill 60% (>= 50% soft-cap).
         vm.prank(alice);
-        v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, alice, block.timestamp);
+        v4Launcher.buy{ value: 60 ether }(id, 60 ether, 1, alice, vm.getBlockTimestamp());
 
         vm.warp(v4Launcher.launchOf(id).deadline + 1);
         v4Launcher.graduate(id);
@@ -411,9 +413,9 @@ contract V4FairLaunchTest is Test {
         // Cannot remove before unlock1; can extend to unlock2.
         vm.startPrank(daoManager);
         vm.expectRevert(V4FairLaunch.LpLocked.selector);
-        v4Launcher.removeUnlockedLiquidity(id, 1, 0, 0, daoManager, block.timestamp, "");
+        v4Launcher.removeUnlockedLiquidity(id, 1, 0, 0, daoManager, vm.getBlockTimestamp(), "");
 
-        uint64 unlock2 = uint64(block.timestamp + 60 days);
+        uint64 unlock2 = uint64(vm.getBlockTimestamp() + 60 days);
         v4Launcher.lockLp(id, unlock2);
         vm.stopPrank();
 
@@ -422,7 +424,7 @@ contract V4FairLaunchTest is Test {
         uint256 ethBefore = daoManager.balance;
         vm.prank(daoManager);
         (uint256 got0, uint256 got1) = v4Launcher.removeUnlockedLiquidity(
-            id, lc.liquidity, 1, 1, daoManager, block.timestamp, ""
+            id, lc.liquidity, 1, 1, daoManager, vm.getBlockTimestamp(), ""
         );
         assertGt(got0, 0);
         assertGt(got1, 0);
@@ -434,22 +436,22 @@ contract V4FairLaunchTest is Test {
         V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
         p.minGraduationBps = 5000;
 
-        newTok.mint(creator, 280_000e18);
+        newTok.mint(creator, 360_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 280_000e18);
+        newTok.approve(address(v4Launcher), 360_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
         // Only 30 ETH total (< 50 ETH soft-cap).
         vm.prank(alice);
-        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, block.timestamp);
+        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        v4Launcher.buy{ value: 10 ether }(id, 10 ether, 1, bob, block.timestamp);
+        v4Launcher.buy{ value: 10 ether }(id, 10 ether, 1, bob, vm.getBlockTimestamp());
 
         vm.warp(v4Launcher.launchOf(id).deadline + 1);
         v4Launcher.expire(id);
 
-        assertEq(newTok.balanceOf(creator), 280_000e18, "creator reclaimed 100% of NEW");
+        assertEq(newTok.balanceOf(creator), 360_000e18, "creator reclaimed 100% of NEW");
 
         uint256 aliceBefore = alice.balance;
         vm.prank(alice);
@@ -487,23 +489,23 @@ contract V4FairLaunchTest is Test {
         p.maxBuyPerWallet = 25_000e18;
         p.walletCapDuration = 5 minutes;
 
-        newTok.mint(creator, 280_000e18);
+        newTok.mint(creator, 360_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 280_000e18);
+        newTok.approve(address(v4Launcher), 360_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
         assertEq(v4Launcher.currentFeeBps(id), 2000);
         vm.prank(alice);
         vm.expectRevert(V4FairLaunch.WalletCapExceeded.selector);
-        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, block.timestamp);
+        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, vm.getBlockTimestamp());
 
-        vm.warp(block.timestamp + 5 minutes);
+        vm.warp(vm.getBlockTimestamp() + 5 minutes);
         assertEq(v4Launcher.currentFeeBps(id), 1025);
         vm.prank(alice);
-        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, block.timestamp);
+        v4Launcher.buy{ value: 20 ether }(id, 20 ether, 1, alice, vm.getBlockTimestamp());
 
-        vm.warp(block.timestamp + 5 minutes);
+        vm.warp(vm.getBlockTimestamp() + 5 minutes);
         assertEq(v4Launcher.currentFeeBps(id), 50);
     }
 
@@ -531,9 +533,9 @@ contract V4FairLaunchTest is Test {
         p.startFeeBps = 100;
         p.baseFeeBps = 100;
 
-        newTok.mint(creator, 280_000e18);
+        newTok.mint(creator, 360_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 280_000e18);
+        newTok.approve(address(v4Launcher), 360_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
@@ -541,7 +543,7 @@ contract V4FairLaunchTest is Test {
 
         // Alice buys with 40 ETH -> 39 ETH net, 0.4 ETH launch fee, 0.6 ETH launchpad fee.
         vm.prank(alice);
-        v4Launcher.buy{ value: 40 ether }(id, 40 ether, 1, alice, block.timestamp);
+        v4Launcher.buy{ value: 40 ether }(id, 40 ether, 1, alice, vm.getBlockTimestamp());
         assertEq(v4Launcher.contributed(id, alice), 39 ether);
         assertEq(v4Launcher.launchOf(id).launchpadFees, 0.6 ether);
 
@@ -557,7 +559,7 @@ contract V4FairLaunchTest is Test {
 
         // Bob completes graduation — reverting launchpad contract does NOT DoS graduation!
         vm.prank(bob);
-        v4Launcher.buy{ value: 70 ether }(id, 70 ether, 1, bob, block.timestamp);
+        v4Launcher.buy{ value: 70 ether }(id, 70 ether, 1, bob, vm.getBlockTimestamp());
         assertEq(
             uint256(v4Launcher.launchOf(id).state), uint256(V4FairLaunch.LaunchState.GRADUATED)
         );
@@ -589,17 +591,16 @@ contract V4FairLaunchTest is Test {
         p.launchpadFeeBps = 200; // 2% launchpad-only fee
         p.quoteTarget = 98_000e6;
         p.saleAllocation = 200_000e18;
-        p.priceMultipleWad = 4e18;
 
-        newTok.mint(creator, 300_000e18);
+        newTok.mint(creator, 400_000e18);
         vm.startPrank(creator);
-        newTok.approve(address(v4Launcher), 300_000e18);
+        newTok.approve(address(v4Launcher), 400_000e18);
         uint256 id = v4Launcher.createLaunch(p);
         vm.stopPrank();
 
         // Alice sends 100,000 USDC -> exact 98,000 USDC net (hits cap) + 2,000 USDC launchpad fee.
         vm.prank(alice);
-        (uint256 grossIn,) = v4Launcher.buy(id, 100_000e6, 1, alice, block.timestamp);
+        (uint256 grossIn,) = v4Launcher.buy(id, 100_000e6, 1, alice, vm.getBlockTimestamp());
         assertEq(grossIn, 100_000e6);
         assertEq(usdc.balanceOf(protocol), 0, "zero SZR protocol cut on launchpad-only fee");
         assertLe(usdc.balanceOf(treasury), 2, "at most 1-2 wei v4 LP rounding dust");
@@ -630,7 +631,6 @@ contract V4FairLaunchTest is Test {
         p.treasuryQuoteBps = 0;
         p.launchpadRecipient = launchpadFeeBps == 0 ? address(0) : launchpad;
         p.launchpadFeeBps = launchpadFeeBps;
-        p.priceMultipleWad = multWad;
 
         newTok.mint(creator, 500_000e18);
         vm.startPrank(creator);
@@ -639,9 +639,11 @@ contract V4FairLaunchTest is Test {
         vm.stopPrank();
 
         vm.prank(alice);
-        (, uint256 aOut) = v4Launcher.buy{ value: aEth }(id, aEth, 1, alice, block.timestamp);
+        (, uint256 aOut) =
+            v4Launcher.buy{ value: aEth }(id, aEth, 1, alice, vm.getBlockTimestamp());
         vm.prank(bob);
-        (, uint256 bOut) = v4Launcher.buy{ value: bEth }(id, bEth, 1, bob, block.timestamp);
+        (, uint256 bOut) =
+            v4Launcher.buy{ value: bEth }(id, bEth, 1, bob, vm.getBlockTimestamp());
 
         V4FairLaunch.V4LaunchConfig memory lc = v4Launcher.launchOf(id);
         assertEq(aOut + bOut, lc.saleAllocation - lc.remainingSale);

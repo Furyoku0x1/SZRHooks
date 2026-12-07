@@ -6,7 +6,9 @@ import { SafeTransferLib } from "solady/utils/SafeTransferLib.sol";
 import { DaoTreasuryHook } from "./DaoTreasuryHook.sol";
 import { IV4PostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol";
 import {
+    IPermit2,
     IV4PoolManager,
+    IV4PositionManager,
     IV4UnlockCallback,
     IWETH,
     V4ModifyLiquidityParams,
@@ -14,11 +16,14 @@ import {
 } from "./interfaces/IV4PoolManager.sol";
 
 /// @notice Single-sided fair launch & atomic Uniswap v4 Pool + Hook activator.
-/// @dev Recreates a 1-sided Uniswap v4 launch with $0 upfront quote capital (supporting both
-/// ERC-20 quotes like WETH/USDC and native ETH `address(0)`), then atomically:
+/// @dev Sells `saleAllocation` at one fixed price, `quoteTarget / saleAllocation`, with $0
+/// upfront quote capital (ERC-20 quotes like WETH/USDC or native ETH `address(0)`). A buyer may
+/// `sell` back at that same price (minus the buy fee already paid) until `deadline`. At
+/// graduation it atomically:
 ///   1. Initializes a real Uniswap v4 pool (`poolManager.initialize`) at the exact zero-price-jump
 ///      `sqrtPriceX96` with ANY Uniswap v4 Hook (`key.hooks`).
-///   2. Seeds a time-locked or permanently locked v4 LP position via `modifyLiquidity`.
+///   2. Seeds the v4 LP position: held here time-locked or permanently locked, or, when
+///      `lpLocker` is set, minted through the PositionManager as an NFT owned by that locker.
 ///   3. Optionally activates the Uniswap v4 Hook via `IV4PostLaunchInitializer.onV4LaunchGraduated`.
 ///   4. Routes launch fees + optional `bufferQuoteBps` and ongoing permissionless `collectFees()`
 ///      directly into a linked `DaoTreasuryHook` (wrapping native ETH to WETH automatically) or a
@@ -52,6 +57,10 @@ contract V4FairLaunch is IV4UnlockCallback {
         /// `0` = immediately removable by `lpOwner`, timestamp = time-locked, `PERMANENT_LOCK` = locked forever.
         uint64 lpUnlockTime;
         address lpOwner;
+        /// Optional integrator locker. When set, the LP is minted through Uniswap's
+        /// `PositionManager` as an NFT owned by this address, which then alone controls the
+        /// liquidity and its fees; `lpOwner`, `lpUnlockTime` and `collectFees` do not apply.
+        address lpLocker;
         address treasuryRecipient;
         address launchpadRecipient;
         /// Optional `DaoTreasuryHook` + `IndexPool` to pipe launch buffer & ongoing v4 swap fees into.
@@ -65,12 +74,13 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint32 feeDecayDuration;
         uint16 startFeeBps;
         uint16 baseFeeBps;
+        /// Fee on `sell`, taken from the quote paid back and routed like buy fees.
+        uint16 sellFeeBps;
         uint16 launchpadFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 quoteTarget;
         uint128 saleAllocation;
-        uint256 priceMultipleWad;
     }
 
     struct V4LaunchConfig {
@@ -86,6 +96,7 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint64 deadline;
         uint64 lpUnlockTime;
         address lpOwner;
+        address lpLocker;
         address treasuryRecipient;
         address launchpadRecipient;
         uint16 launchpadFeeBps;
@@ -99,6 +110,8 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint32 feeDecayDuration;
         uint16 startFeeBps;
         uint16 baseFeeBps;
+        /// Fee on `sell`, taken from the quote paid back and routed like buy fees.
+        uint16 sellFeeBps;
         uint32 walletCapDuration;
         uint128 maxBuyPerWallet;
         uint128 quoteTarget;
@@ -108,12 +121,8 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint128 saleAllocation;
         uint128 lpReserve;
         uint128 remainingSale;
-        uint128 virtualU;
-        uint128 virtualS;
         uint128 liquidity;
         uint160 gradSqrtPriceX96;
-        uint256 progressU;
-        uint256 invariantL2;
     }
 
     struct CallbackArgs {
@@ -139,13 +148,15 @@ contract V4FairLaunch is IV4UnlockCallback {
     uint160 internal constant AFTER_ADD_LIQUIDITY_RETURNS_DELTA_FLAG = 1 << 1;
     uint160 internal constant AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA_FLAG = 1 << 0;
 
-    uint256 public constant MIN_PRICE_MULTIPLE = 1.25e18;
-    uint256 public constant MAX_PRICE_MULTIPLE = 100e18;
     uint256 public constant MIN_LP_QUOTE_BPS = 5000;
     uint256 public constant MAX_START_FEE_BPS = 5000;
     uint256 public constant MAX_BASE_FEE_BPS = 500;
     uint256 public constant MAX_LAUNCHPAD_FEE_BPS = 500;
     uint256 public constant PROTOCOL_FEE_BPS = 1500;
+    /// After `deadline + EXPIRE_GRACE` a launch still `ACTIVE` may always be expired, so a
+    /// graduation that cannot succeed (e.g. the v4 pool was initialized by someone else)
+    /// never traps buyers' funds.
+    uint256 public constant EXPIRE_GRACE = 3 days;
 
     uint8 internal constant ACTION_GRADUATE_ADD = 1;
     uint8 internal constant ACTION_COLLECT = 2;
@@ -154,6 +165,9 @@ contract V4FairLaunch is IV4UnlockCallback {
     IV4PoolManager public immutable poolManager;
     IWETH public immutable weth;
     address public immutable protocol;
+    /// Uniswap v4 `PositionManager` and Permit2; both zero disables `lpLocker` launches.
+    IV4PositionManager public immutable positionManager;
+    IPermit2 public immutable permit2;
 
     uint256 public launchCount;
     mapping(uint256 id => V4LaunchConfig) internal _launches;
@@ -215,6 +229,13 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint256 newOut,
         uint256 progressU
     );
+    event Sold(
+        uint256 indexed launchId,
+        address indexed seller,
+        uint256 quoteOut,
+        uint256 fee,
+        uint256 newIn
+    );
     event V4Graduated(
         uint256 indexed launchId,
         address indexed v4Hooks,
@@ -233,13 +254,21 @@ contract V4FairLaunch is IV4UnlockCallback {
     event LpLockedUntil(uint256 indexed launchId, uint64 unlockTime);
     event LaunchpadFeesClaimed(uint256 indexed launchId, address indexed to, uint256 amount);
 
-    constructor(IV4PoolManager poolManager_, IWETH weth_, address protocol_) {
+    constructor(
+        IV4PoolManager poolManager_,
+        IWETH weth_,
+        address protocol_,
+        IV4PositionManager positionManager_,
+        IPermit2 permit2_
+    ) {
         if (address(poolManager_) == address(0) || protocol_ == address(0)) {
             revert ZeroAddress();
         }
         poolManager = poolManager_;
         weth = weth_;
         protocol = protocol_;
+        positionManager = positionManager_;
+        permit2 = permit2_;
     }
 
     modifier nonReentrant() {
@@ -254,7 +283,9 @@ contract V4FairLaunch is IV4UnlockCallback {
     }
 
     receive() external payable {
-        if (msg.sender != address(poolManager)) revert UnexpectedEther();
+        if (msg.sender != address(poolManager) && msg.sender != address(positionManager)) {
+            revert UnexpectedEther();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -294,6 +325,7 @@ contract V4FairLaunch is IV4UnlockCallback {
         cfg.deadline = p.deadline;
         cfg.lpUnlockTime = p.lpUnlockTime;
         cfg.lpOwner = p.lpOwner;
+        cfg.lpLocker = p.lpLocker;
         cfg.treasuryRecipient = p.treasuryRecipient;
         cfg.launchpadRecipient = p.launchpadRecipient;
         cfg.launchpadFeeBps = p.launchpadFeeBps;
@@ -307,11 +339,12 @@ contract V4FairLaunch is IV4UnlockCallback {
         cfg.feeDecayDuration = p.feeDecayDuration;
         cfg.startFeeBps = p.startFeeBps;
         cfg.baseFeeBps = p.baseFeeBps;
+        cfg.sellFeeBps = p.sellFeeBps;
         cfg.walletCapDuration = p.walletCapDuration;
         cfg.maxBuyPerWallet = p.maxBuyPerWallet;
         cfg.quoteTarget = p.quoteTarget;
 
-        _initCurve(cfg, p.saleAllocation, p.lpQuoteBps, p.priceMultipleWad);
+        _initCurve(cfg, p.saleAllocation, p.lpQuoteBps);
         if (p.hookInitData.length != 0) _hookInitData[launchId] = p.hookInitData;
         if (p.graduationHookData.length != 0) _gradHookData[launchId] = p.graduationHookData;
 
@@ -329,10 +362,10 @@ contract V4FairLaunch is IV4UnlockCallback {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 1: Buy-Only 1-Sided Curve (ERC-20 or Native ETH)
+    // Phase 1: Fixed-Price Sale (ERC-20 or Native ETH)
     // -------------------------------------------------------------------------
 
-    /// @notice Buys `newToken` along the 1-sided curve. For native ETH launches
+    /// @notice Buys `newToken` at the fixed sale price. For native ETH launches
     /// (`quoteToken == address(0)`), pass ETH via `msg.value` (excess is refunded).
     function buy(
         uint256 launchId,
@@ -355,9 +388,18 @@ contract V4FairLaunch is IV4UnlockCallback {
 
         bool filled;
         (newOut, filled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
-        emit Bought(launchId, beneficiary, grossIn, netIn, fee, lpFee, newOut, cfg.progressU);
+        emit Bought(
+            launchId,
+            beneficiary,
+            grossIn,
+            netIn,
+            fee,
+            lpFee,
+            newOut,
+            uint256(cfg.raised).fullMulDiv(WAD, cfg.quoteTarget)
+        );
 
-        if (filled) _graduate(launchId, cfg, true);
+        if (filled) _graduate(launchId, cfg);
     }
 
     function _fillQuoteBuy(
@@ -389,8 +431,14 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint256 minNewOut
     ) internal returns (uint256 newOut, bool filled) {
         filled = cfg.raised == cfg.quoteTarget;
-        uint256 newU = filled ? WAD : uint256(cfg.raised).fullMulDiv(WAD, cfg.quoteTarget);
-        newOut = _advanceCurve(cfg, newU, filled);
+        // Fixed price: sold so far is the same share of the allocation as `raised` is of the
+        // target, rounded down; the filling buy takes whatever is left.
+        uint256 rem = cfg.remainingSale;
+        uint256 sale = cfg.saleAllocation;
+        uint256 nextRem = filled ? 0 : sale - sale.fullMulDiv(cfg.raised, cfg.quoteTarget);
+        if (nextRem > rem) nextRem = rem; // a sell can leave `rem` a few wei under the formula
+        cfg.remainingSale = uint128(nextRem);
+        newOut = rem - nextRem;
         if (newOut < minNewOut) revert Slippage();
 
         uint256 nextPurchased = purchasedNew[launchId][beneficiary] + newOut;
@@ -400,6 +448,44 @@ contract V4FairLaunch is IV4UnlockCallback {
                 && nextPurchased > cfg.maxBuyPerWallet
         ) revert WalletCapExceeded();
         purchasedNew[launchId][beneficiary] = nextPurchased;
+    }
+
+    /// @notice Sells escrowed `newToken` back at the sale price while the sale is open: takes
+    /// `quoteAmount` of the caller's own net contribution back out and returns the `newToken`
+    /// it bought to the sale. Buy fees are not refunded,
+    /// and `sellFeeBps` of the amount is kept as a fee.
+    function sell(uint256 launchId, uint256 quoteAmount)
+        external
+        nonReentrant
+        returns (uint256 newIn)
+    {
+        V4LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
+        if (block.timestamp > cfg.deadline) revert Expired();
+
+        // Checked subtraction: a seller can only take out what they put in.
+        contributed[launchId][msg.sender] -= quoteAmount;
+        cfg.raised -= uint128(quoteAmount);
+
+        uint256 rem = cfg.remainingSale;
+        uint256 sale = cfg.saleAllocation;
+        newIn = sale - sale.fullMulDiv(cfg.raised, cfg.quoteTarget) - rem;
+        uint256 held = purchasedNew[launchId][msg.sender];
+        if (newIn > held) newIn = held;
+        if (newIn == 0) revert ZeroAmount();
+        // What leaves the seller is exactly what returns to the sale.
+        purchasedNew[launchId][msg.sender] = held - newIn;
+        cfg.remainingSale = uint128(rem + newIn);
+
+        // The sell fee joins the buy fees, after the launchpad takes its usual rate out of it;
+        // the seller gets the rest of their principal.
+        uint256 fee = quoteAmount * cfg.sellFeeBps / BPS;
+        uint256 lpFee = quoteAmount * cfg.launchpadFeeBps / BPS;
+        if (lpFee > fee) lpFee = fee;
+        cfg.accruedFees += uint128(fee - lpFee);
+        cfg.launchpadFees += uint128(lpFee);
+        _sendAsset(cfg.quoteToken, msg.sender, quoteAmount - fee);
+        emit Sold(launchId, msg.sender, quoteAmount - fee, fee, newIn);
     }
 
     // -------------------------------------------------------------------------
@@ -413,7 +499,7 @@ contract V4FairLaunch is IV4UnlockCallback {
         if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
 
         if (cfg.raised == cfg.quoteTarget) {
-            _graduate(launchId, cfg, true);
+            _graduate(launchId, cfg);
             return;
         }
         if (block.timestamp <= cfg.deadline) revert SoftCapNotMet();
@@ -423,7 +509,7 @@ contract V4FairLaunch is IV4UnlockCallback {
                 || fillWad < uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
         ) revert SoftCapNotMet();
 
-        _graduate(launchId, cfg, false);
+        _graduate(launchId, cfg);
     }
 
     /// @notice Claims a buyer's escrowed `newToken` allocation after graduation.
@@ -442,22 +528,25 @@ contract V4FairLaunch is IV4UnlockCallback {
         V4LaunchConfig storage cfg = _loadLaunch(launchId);
         if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
         if (block.timestamp <= cfg.deadline) revert NotExpired();
-        if (cfg.raised == cfg.quoteTarget) revert SoftCapMet();
-        uint256 fillWad = uint256(cfg.raised).fullMulDiv(WAD, cfg.quoteTarget);
-        if (
-            cfg.minGraduationBps != 0
-                && fillWad >= uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
-        ) revert SoftCapMet();
+        if (block.timestamp <= uint256(cfg.deadline) + EXPIRE_GRACE) {
+            if (cfg.raised == cfg.quoteTarget) revert SoftCapMet();
+            uint256 fillWad = uint256(cfg.raised).fullMulDiv(WAD, cfg.quoteTarget);
+            if (
+                cfg.minGraduationBps != 0
+                    && fillWad >= uint256(cfg.minGraduationBps).fullMulDiv(WAD, BPS)
+            ) revert SoftCapMet();
+        }
 
         cfg.state = LaunchState.EXPIRED;
 
         uint256 fees = cfg.accruedFees;
         if (fees != 0) {
             cfg.accruedFees = 0;
+            // A fee recipient that cannot receive must never block refunds, so a failed fee
+            // payout is skipped (that fee stays here, forfeited) instead of reverting.
             uint256 protoCut = fees.fullMulDiv(PROTOCOL_FEE_BPS, BPS);
-            if (protoCut != 0) _sendAsset(cfg.quoteToken, protocol, protoCut);
-            uint256 rem = fees - protoCut;
-            if (rem != 0) _sendAsset(cfg.quoteToken, cfg.treasuryRecipient, rem);
+            _trySend(cfg.quoteToken, protocol, protoCut);
+            _trySend(cfg.quoteToken, cfg.treasuryRecipient, fees - protoCut);
         }
 
         uint256 totalNew = uint256(cfg.saleAllocation) + cfg.lpReserve;
@@ -695,11 +784,12 @@ contract V4FairLaunch is IV4UnlockCallback {
     // Internal Graduation, Curve & Routing Logic
     // -------------------------------------------------------------------------
 
-    function _graduate(uint256 launchId, V4LaunchConfig storage cfg, bool hardCap) internal {
+    function _graduate(uint256 launchId, V4LaunchConfig storage cfg) internal {
         cfg.state = LaunchState.GRADUATED;
 
         uint256 availNew = uint256(cfg.lpReserve) + cfg.remainingSale;
-        (uint256 actualNew, uint256 actualQuote) = _seedV4Pool(launchId, cfg, hardCap, availNew);
+        (uint256 actualNew, uint256 actualQuote, uint128 liquidity) =
+            _seedV4Pool(launchId, cfg, availNew);
 
         // Dispose any unused NEW (soft-cap unsold + 1-2 wei LP rounding dust).
         uint256 unusedNew = availNew - actualNew;
@@ -718,67 +808,121 @@ contract V4FairLaunch is IV4UnlockCallback {
                     cfg.key,
                     launchId,
                     cfg.newToken,
-                    cfg.liquidity,
+                    liquidity,
                     cfg.gradSqrtPriceX96,
                     _hookInitData[launchId]
                 );
         }
 
         emit V4Graduated(
-            launchId, cfg.key.hooks, cfg.gradSqrtPriceX96, cfg.liquidity, actualNew, actualQuote
+            launchId, cfg.key.hooks, cfg.gradSqrtPriceX96, liquidity, actualNew, actualQuote
         );
     }
 
-    function _seedV4Pool(
-        uint256 launchId,
-        V4LaunchConfig storage cfg,
-        bool hardCap,
-        uint256 availNew
-    ) internal returns (uint256 actualNew, uint256 actualQuote) {
-        (uint256 amt0, uint256 amt1) = _targetSeedAmounts(cfg, hardCap, availNew);
+    function _seedV4Pool(uint256 launchId, V4LaunchConfig storage cfg, uint256 availNew)
+        internal
+        returns (uint256 actualNew, uint256 actualQuote, uint128 liquidity)
+    {
+        (uint256 amt0, uint256 amt1) = _targetSeedAmounts(cfg, availNew);
         uint160 sqrtPriceX96 = _encodeSqrtPriceX96(amt0, amt1);
         cfg.gradSqrtPriceX96 = sqrtPriceX96;
 
         poolManager.initialize(cfg.key, sqrtPriceX96);
+        liquidity = _fullRangeLiquidity(amt0, amt1, sqrtPriceX96);
 
-        bytes memory res = _unlock(
-            CallbackArgs({
-                action: ACTION_GRADUATE_ADD,
-                launchId: launchId,
-                liquidityDelta: _fullRangeLiquidity(amt0, amt1, sqrtPriceX96),
-                bound0: amt0,
-                bound1: amt1,
-                hookData: _gradHookData[launchId]
-            })
-        );
-        (uint256 paid0, uint256 paid1) = abi.decode(res, (uint256, uint256));
+        // From here `amt0` / `amt1` hold what was actually paid.
+        if (cfg.lpLocker != address(0)) {
+            (amt0, amt1) = _mintToLocker(launchId, cfg, liquidity, amt0, amt1);
+        } else {
+            bytes memory res = _unlock(
+                CallbackArgs({
+                    action: ACTION_GRADUATE_ADD,
+                    launchId: launchId,
+                    liquidityDelta: liquidity,
+                    bound0: amt0,
+                    bound1: amt1,
+                    hookData: _gradHookData[launchId]
+                })
+            );
+            (amt0, amt1) = abi.decode(res, (uint256, uint256));
+        }
         bool newIs0 = cfg.key.currency0 == cfg.newToken;
-        actualNew = newIs0 ? paid0 : paid1;
-        actualQuote = newIs0 ? paid1 : paid0;
+        actualNew = newIs0 ? amt0 : amt1;
+        actualQuote = newIs0 ? amt1 : amt0;
     }
 
-    function _targetSeedAmounts(V4LaunchConfig storage cfg, bool hardCap, uint256 availNew)
+    /// Mints the LP through Uniswap's `PositionManager` as an NFT owned by `lpLocker`:
+    /// MINT_POSITION (0x02), SETTLE_PAIR (0x0d), then SWEEP (0x14) of any unused native ETH
+    /// back here. What was actually paid is read from this contract's own balances.
+    function _mintToLocker(
+        uint256 launchId,
+        V4LaunchConfig storage cfg,
+        uint128 liquidity,
+        uint256 amt0,
+        uint256 amt1
+    ) internal returns (uint256 paid0, uint256 paid1) {
+        address c0 = cfg.key.currency0;
+        address c1 = cfg.key.currency1;
+        paid0 = _balance(c0);
+        paid1 = _balance(c1);
+
+        uint256 value;
+        if (c0 == address(0)) value = amt0;
+        else _permit(c0, amt0);
+        _permit(c1, amt1);
+
+        bytes[] memory params = new bytes[](3);
+        params[0] = _mintParams(launchId, cfg, liquidity, amt0, amt1);
+        params[1] = abi.encode(c0, c1);
+        params[2] = abi.encode(address(0), address(this));
+        positionManager.modifyLiquidities{ value: value }(
+            abi.encode(hex"020d14", params), block.timestamp
+        );
+
+        paid0 -= _balance(c0);
+        paid1 -= _balance(c1);
+    }
+
+    function _mintParams(
+        uint256 launchId,
+        V4LaunchConfig storage cfg,
+        uint128 liquidity,
+        uint256 amt0,
+        uint256 amt1
+    ) internal view returns (bytes memory) {
+        return abi.encode(
+            cfg.key,
+            cfg.tickLower,
+            cfg.tickUpper,
+            uint256(liquidity),
+            uint128(amt0),
+            uint128(amt1),
+            cfg.lpLocker,
+            _gradHookData[launchId]
+        );
+    }
+
+    /// Lets `PositionManager` pull `amount` of `token` through Permit2, for this block only.
+    function _permit(address token, uint256 amount) internal {
+        SafeTransferLib.safeApproveWithRetry(token, address(permit2), amount);
+        permit2.approve(
+            token, address(positionManager), uint160(amount), uint48(block.timestamp)
+        );
+    }
+
+    /// The pool opens at the sale price: `lpQuoteBps` of what was raised, paired with the
+    /// `newToken` that amount buys at `quoteTarget / saleAllocation`.
+    function _targetSeedAmounts(V4LaunchConfig storage cfg, uint256 availNew)
         internal
         view
         returns (uint256 amt0, uint256 amt1)
     {
         uint256 lpQuote = uint256(cfg.raised).fullMulDiv(cfg.lpQuoteBps, BPS);
-        uint256 lpNew = hardCap ? uint256(cfg.lpReserve) : _softCapLpNew(cfg, lpQuote, availNew);
+        uint256 lpNew = lpQuote.fullMulDiv(cfg.saleAllocation, cfg.quoteTarget);
+        if (lpNew > availNew) lpNew = availNew;
         bool newIs0 = cfg.key.currency0 == cfg.newToken;
         amt0 = newIs0 ? lpNew : lpQuote;
         amt1 = newIs0 ? lpQuote : lpNew;
-    }
-
-    function _softCapLpNew(V4LaunchConfig storage cfg, uint256 lpQuote, uint256 availNew)
-        internal
-        view
-        returns (uint256)
-    {
-        uint256 lambdaWad = lpQuote.fullMulDiv(WAD, cfg.quoteTarget);
-        uint256 idealNew = lambdaWad.fullMulDiv(
-            uint256(cfg.remainingSale) + cfg.virtualS, cfg.progressU + cfg.virtualU
-        );
-        return idealNew < availNew ? idealNew : availNew;
     }
 
     function _routeGraduationQuoteExtras(V4LaunchConfig storage cfg, uint256 actualQuote)
@@ -869,6 +1013,10 @@ contract V4FairLaunch is IV4UnlockCallback {
         if (p.v4TickSpacing <= 0) revert InvalidConfig();
         if (p.deadline <= block.timestamp) revert InvalidConfig();
         if (p.lpOwner == address(0) || p.lpOwner == address(this)) revert ZeroAddress();
+        if (
+            p.lpLocker == address(this)
+                || (p.lpLocker != address(0) && address(positionManager) == address(0))
+        ) revert InvalidConfig();
         if (p.treasuryRecipient == address(0) || p.treasuryRecipient == address(this)) {
             revert ZeroAddress();
         }
@@ -897,16 +1045,15 @@ contract V4FairLaunch is IV4UnlockCallback {
             revert InvalidConfig();
         }
         if (p.minGraduationBps >= BPS) revert InvalidConfig();
-        if (p.baseFeeBps > MAX_BASE_FEE_BPS || p.startFeeBps > MAX_START_FEE_BPS) {
+        if (
+            p.baseFeeBps > MAX_BASE_FEE_BPS || p.sellFeeBps > MAX_BASE_FEE_BPS
+                || p.startFeeBps > MAX_START_FEE_BPS
+        ) {
             revert InvalidConfig();
         }
         if (p.startFeeBps < p.baseFeeBps) revert InvalidConfig();
         if (p.quoteTarget == 0 || p.quoteTarget > type(uint112).max) revert InvalidConfig();
         if (p.saleAllocation == 0 || p.saleAllocation > type(uint112).max) {
-            revert InvalidConfig();
-        }
-        if (p.priceMultipleWad < MIN_PRICE_MULTIPLE || p.priceMultipleWad > MAX_PRICE_MULTIPLE)
-        {
             revert InvalidConfig();
         }
     }
@@ -926,25 +1073,13 @@ contract V4FairLaunch is IV4UnlockCallback {
         return (lower, upper);
     }
 
-    function _initCurve(
-        V4LaunchConfig storage cfg,
-        uint128 saleAllocation,
-        uint16 lpQuoteBps,
-        uint256 priceMultipleWad
-    ) internal {
-        uint256 sqrtR = FixedPointMathLib.sqrt(priceMultipleWad * WAD);
-        uint256 vU = WAD.fullMulDiv(WAD, sqrtR - WAD);
-        uint256 vS = uint256(saleAllocation).fullMulDiv(vU, WAD);
-        uint256 lpRes =
-            uint256(saleAllocation).fullMulDiv(lpQuoteBps, BPS).fullMulDiv(WAD, sqrtR);
-        if (lpRes == 0 || lpRes > type(uint128).max) revert InvalidConfig();
-
+    function _initCurve(V4LaunchConfig storage cfg, uint128 saleAllocation, uint16 lpQuoteBps)
+        internal
+    {
+        uint256 lpRes = uint256(saleAllocation).fullMulDiv(lpQuoteBps, BPS);
         cfg.saleAllocation = saleAllocation;
         cfg.remainingSale = saleAllocation;
         cfg.lpReserve = uint128(lpRes);
-        cfg.virtualU = uint128(vU);
-        cfg.virtualS = uint128(vS);
-        cfg.invariantL2 = vU * (uint256(saleAllocation) + vS);
     }
 
     function _currentLaunchFeeBps(V4LaunchConfig storage cfg) internal view returns (uint256) {
@@ -984,25 +1119,6 @@ contract V4FairLaunch is IV4UnlockCallback {
             lpFee = totalFee.fullMulDiv(launchpadFeeBps, totalFeeBps);
             fee = totalFee - lpFee;
         }
-    }
-
-    function _advanceCurve(V4LaunchConfig storage cfg, uint256 newU, bool filled)
-        internal
-        returns (uint256 newOut)
-    {
-        uint256 rem = cfg.remainingSale;
-        if (filled) {
-            cfg.progressU = WAD;
-            cfg.remainingSale = 0;
-            return rem;
-        }
-        uint256 denom = newU + cfg.virtualU;
-        uint256 nextPlusSv = (cfg.invariantL2 + denom - 1) / denom;
-        uint256 nextRem = nextPlusSv > cfg.virtualS ? nextPlusSv - cfg.virtualS : 0;
-        if (nextRem > rem) nextRem = rem;
-        cfg.progressU = newU;
-        cfg.remainingSale = uint128(nextRem);
-        return rem - nextRem;
     }
 
     function _collectQuotePayment(address quoteToken, uint256 grossIn) internal {
@@ -1052,6 +1168,15 @@ contract V4FairLaunch is IV4UnlockCallback {
     function _sendAsset(address currency, address to, uint256 amount) internal {
         if (currency == address(0)) SafeTransferLib.safeTransferETH(to, amount);
         else _transfer(currency, to, amount);
+    }
+
+    /// Payout whose failure is ignored instead of bubbled. The ETH call's gas is capped so
+    /// a recipient cannot burn the caller's whole gas limit.
+    function _trySend(address currency, address to, uint256 amount) internal {
+        bool ok;
+        if (currency == address(0)) (ok,) = to.call{ value: amount, gas: 100_000 }("");
+        else (ok,) = currency.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
+        ok;
     }
 
     function _transfer(address token, address to, uint256 amount) internal {

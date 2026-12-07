@@ -16,8 +16,11 @@ import { IERC20Decimals, IIndexPool, IIndexPoolFactory } from "./interfaces/IInd
 /// `daoToken` rewards without paying `IndexPool.donate()`'s 30% donation cut. When organic sell
 /// pressure pushes `daoToken` down inside `IndexPool`, `afterSwap` automatically buys `daoToken`
 /// back using `tokenOut` (or any other held revenue currency of the same pool, exploiting the
-/// N-token shared invariant), capped strictly at `min(preSwapPrice, ewmaPrice * maxPremiumBps)` so
-/// single-tx sandwiches cannot force inflated buybacks. Never reverts `Blocked()`: all swap-time
+/// N-token shared invariant), capped strictly at
+/// `min(preSwapPrice, ewmaPrice * maxPremiumBps, capSpot)`, where `capSpot` falls to pre-block
+/// spot at once and rises only at the EWMA's pace, so a pump in the same or the previous block
+/// cannot force inflated buybacks. A pump held for a large part of `twapWindow` still can;
+/// `maxPerSwap` / `maxPerDay` bound that. Never reverts `Blocked()`: all swap-time
 /// failures fail silently so user swaps always execute.
 contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
     enum Mode {
@@ -68,6 +71,9 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
         uint128 maxPerSwap;
         uint128 maxPerDay;
         uint256 ewmaPriceWad;
+        /// Buyback ceiling: drops to pre-block spot at once, climbs back only at the EWMA's
+        /// pace, so a pump (same block or the block before) cannot raise it.
+        uint256 capSpotWad;
     }
 
     struct StakeState {
@@ -700,6 +706,9 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
         );
         uint256 ewmaCap = _mulDiv(payInfo.ewmaPriceWad, cfg.maxPremiumBps, BPS);
         uint256 pCap = preSpot < ewmaCap ? preSpot : ewmaCap;
+        // Never buy above the slow-rising ceiling, or a buy-then-sell-in-slices would have the
+        // hook re-buy at the attacker's own pumped price.
+        if (payInfo.capSpotWad < pCap) pCap = payInfo.capSpotWad;
         if (spotNow >= pCap) return (0, 0);
 
         spend = _computeSpend(cfg, payInfo, balPayNow, spotNow, pCap, avail);
@@ -808,6 +817,15 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
         uint256 spot = _spotPrice(
             balDao, cfg.daoWeight, cfg.daoScale, balTok, info.weight, info.scale
         );
+        uint256 cap = info.capSpotWad;
+        if (cap != 0 && spot > cap) {
+            // Same time-weighted step and upward clamp as the EWMA below.
+            uint256 capUp = cap + _mulDiv(spot - cap, weight, window);
+            uint256 capMax = _mulDiv(cap, BPS + MAX_UP_STEP_BPS, BPS);
+            info.capSpotWad = capUp < capMax ? capUp : capMax;
+        } else {
+            info.capSpotWad = spot;
+        }
         uint256 prev = info.ewmaPriceWad;
         if (prev == 0) {
             info.ewmaPriceWad = spot;

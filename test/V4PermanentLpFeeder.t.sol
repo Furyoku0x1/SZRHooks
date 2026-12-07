@@ -287,7 +287,7 @@ contract V4PermanentLpFeederTest is Test {
             else MockToken(tokens[i]).mint(creator, startAmounts[i]);
             ERC20(tokens[i]).approve(address(indexPool), startAmounts[i]);
         }
-        indexPool.start(startAmounts, 1_000_000e18, block.timestamp);
+        indexPool.start(startAmounts, 1_000_000e18, vm.getBlockTimestamp());
         hook.configurePool(
             address(indexPool),
             DaoTreasuryHook.ConfigParams({
@@ -401,17 +401,17 @@ contract V4PermanentLpFeederTest is Test {
         uint256 id = feeder.createPosition(
             address(indexPool), key, -887_220, 887_220, feeder.PERMANENT_LOCK(), daoTreasury
         );
-        feeder.addLiquidity(id, 50e18, 50e18, 50e18, block.timestamp, "");
+        feeder.addLiquidity(id, 50e18, 50e18, 50e18, vm.getBlockTimestamp(), "");
         vm.stopPrank();
 
         assertEq(feeder.positionOf(id).liquidity, 50e18);
         assertEq(feeder.positionOf(id).unlockTime, feeder.PERMANENT_LOCK());
 
         // Principal can NEVER be removed — even 100 years later!
-        vm.warp(block.timestamp + 100 * 365 days);
+        vm.warp(vm.getBlockTimestamp() + 100 * 365 days);
         vm.prank(daoManager);
         vm.expectRevert(V4PermanentLpFeeder.PositionLocked.selector);
-        feeder.removeLiquidity(id, 1, 0, 0, daoTreasury, block.timestamp, "");
+        feeder.removeLiquidity(id, 1, 0, 0, daoTreasury, vm.getBlockTimestamp(), "");
 
         // Simulate v4 swap fees accrued: 5 WETH + 10,000 DAO.
         (uint128 f0, uint128 f1) = key.currency0 == address(weth)
@@ -433,7 +433,9 @@ contract V4PermanentLpFeederTest is Test {
         // Now a trader dumps DAO -> WETH on the real IndexPool: hook buys back DAO using the
         // v4-fed WETH buffer!
         vm.prank(trader);
-        indexPool.swap(address(dao), address(weth), 40_000e18, true, 0, trader, block.timestamp);
+        indexPool.swap(
+            address(dao), address(weth), 40_000e18, true, 0, trader, vm.getBlockTimestamp()
+        );
 
         assertLt(
             hook.tokenInfoOf(address(indexPool), address(weth)).held,
@@ -459,7 +461,9 @@ contract V4PermanentLpFeederTest is Test {
         );
         uint256 ethBefore = daoManager.balance;
         // Send 15 ETH (excess 5 ETH must be refunded cleanly).
-        feeder.addLiquidity{ value: 15 ether }(id, 10e6, 10 ether, 10e6, block.timestamp, "");
+        feeder.addLiquidity{ value: 15 ether }(
+            id, 10e6, 10 ether, 10e6, vm.getBlockTimestamp(), ""
+        );
         vm.stopPrank();
 
         assertEq(ethBefore - daoManager.balance, 10 ether, "exact ETH spent, excess refunded");
@@ -496,21 +500,21 @@ contract V4PermanentLpFeederTest is Test {
         V4PoolKey memory key = _pairKey(address(weth), address(usdc));
         v4pm.setRates(key, 1, 1);
 
-        uint64 lock1 = uint64(block.timestamp + 30 days);
+        uint64 lock1 = uint64(vm.getBlockTimestamp() + 30 days);
         vm.startPrank(daoManager);
         uint256 id =
             feeder.createPosition(address(indexPool), key, -600, 600, lock1, daoTreasury);
-        feeder.addLiquidity(id, 10_000, 10_000, 10_000, block.timestamp, "");
+        feeder.addLiquidity(id, 10_000, 10_000, 10_000, vm.getBlockTimestamp(), "");
 
         // Cannot remove while locked, cannot shorten lock.
         vm.expectRevert(V4PermanentLpFeeder.PositionLocked.selector);
-        feeder.removeLiquidity(id, 5_000, 0, 0, daoTreasury, block.timestamp, "");
+        feeder.removeLiquidity(id, 5_000, 0, 0, daoTreasury, vm.getBlockTimestamp(), "");
 
         vm.expectRevert(V4PermanentLpFeeder.InvalidLock.selector);
         feeder.lockPosition(id, lock1 - 1);
 
         // Extend lock to 60 days.
-        uint64 lock2 = uint64(block.timestamp + 60 days);
+        uint64 lock2 = uint64(vm.getBlockTimestamp() + 60 days);
         feeder.lockPosition(id, lock2);
         vm.stopPrank();
 
@@ -519,8 +523,9 @@ contract V4PermanentLpFeederTest is Test {
 
         vm.warp(lock2);
         vm.prank(daoManager);
-        (uint256 got0, uint256 got1) =
-            feeder.removeLiquidity(id, 5_000, 5_000, 5_000, daoTreasury, block.timestamp, "");
+        (uint256 got0, uint256 got1) = feeder.removeLiquidity(
+            id, 5_000, 5_000, 5_000, daoTreasury, vm.getBlockTimestamp(), ""
+        );
 
         assertEq(got0, 5_000);
         assertEq(got1, 5_000);
@@ -541,7 +546,7 @@ contract V4PermanentLpFeederTest is Test {
         uint256 id = feeder.createPosition(
             address(indexPool), key, -600, 600, feeder.PERMANENT_LOCK(), daoTreasury
         );
-        feeder.addLiquidity(id, 10_000, 10_000, 10_000, block.timestamp, "");
+        feeder.addLiquidity(id, 10_000, 10_000, 10_000, vm.getBlockTimestamp(), "");
         vm.stopPrank();
 
         // Accrue fees where currency0 fee < new principal (500 < 2000) and currency1 fee > new
@@ -549,7 +554,7 @@ contract V4PermanentLpFeederTest is Test {
         _accrueErc20Fees(id, key, -600, 600, 500, 5_000);
 
         vm.prank(daoManager);
-        feeder.addLiquidity(id, 2_000, 2_000, 2_000, block.timestamp, "");
+        feeder.addLiquidity(id, 2_000, 2_000, 2_000, vm.getBlockTimestamp(), "");
 
         // Zero dust left in feeder!
         assertEq(extToken.balanceOf(address(feeder)), 0);
@@ -618,7 +623,7 @@ contract V4PermanentLpFeederTest is Test {
         uint256 id = feeder.createPosition(
             address(indexPool), key, -887_270, 887_270, feeder.PERMANENT_LOCK(), daoTreasury
         );
-        feeder.addLiquidity{ value: 1000 }(id, 1000, 1000, 1000, block.timestamp, "");
+        feeder.addLiquidity{ value: 1000 }(id, 1000, 1000, 1000, vm.getBlockTimestamp(), "");
         vm.stopPrank();
 
         usdc.mint(address(this), f1);
@@ -658,7 +663,7 @@ contract V4PermanentLpFeederTest is Test {
         uint256 id = feeder.createPosition(
             address(indexPool), key, -600, 600, feeder.PERMANENT_LOCK(), daoTreasury
         );
-        feeder.addLiquidity(id, 1000, 1000, 1000, block.timestamp, "");
+        feeder.addLiquidity(id, 1000, 1000, 1000, vm.getBlockTimestamp(), "");
         vm.stopPrank();
 
         // Accrue 500 DAO + 2 WETH v4 swap fees on the DAO/WETH v4 pool.

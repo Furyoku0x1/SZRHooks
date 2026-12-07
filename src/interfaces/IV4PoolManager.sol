@@ -43,3 +43,14 @@ interface IV4UnlockCallback {
 interface IWETH {
     function deposit() external payable;
 }
+
+/// @notice The one call used on Uniswap v4-periphery's `PositionManager`.
+interface IV4PositionManager {
+    /// `unlockData` is `abi.encode(bytes actions, bytes[] params)`.
+    function modifyLiquidities(bytes calldata unlockData, uint256 deadline) external payable;
+}
+
+/// @notice The one call used on Permit2, through which `PositionManager` pulls ERC-20s.
+interface IPermit2 {
+    function approve(address token, address spender, uint160 amount, uint48 expiration) external;
+}
