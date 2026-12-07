@@ -21,9 +21,9 @@ import { IPostLaunchInitializer } from "./interfaces/IPostLaunchInitializer.sol"
 ///      price jump), splits raised quote tokens per `(lpQuoteBps, bufferQuoteBps,
 ///      treasuryQuoteBps)`, activates `postHook` (including configuring `DaoTreasuryHook`,
 ///      funding day-0 buyback buffers, and locking minted `IDX` POL), and unlocks buyer `claim()`.
-///   3. If the launch misses its liquidity target by `deadline`, `expire()` returns 100% of
-///      escrowed `newToken` to the creator and opens exact 1:1 `refund()` in every buyer's
-///      original quote currency(ies).
+///   3. If the launch misses its liquidity target by `deadline`, `expire()` opens exact 1:1
+///      `refund()` in every buyer's original quote currency(ies), and the creator takes the
+///      escrowed `newToken` back with `reclaim()`.
 contract IndexFairLaunch {
     using FixedPointMathLib for uint256;
 
@@ -121,7 +121,11 @@ contract IndexFairLaunch {
         uint128 maxBuyPerWallet;
         uint128 saleAllocation;
         uint128 lpReserve;
+        /// Unsold `newToken` while `ACTIVE`. Once `GRADUATED`: what claims set aside against
+        /// refunded quote, waiting for `reclaim`.
         uint128 remainingSale;
+        /// Weighted fill of the raise while `ACTIVE`. Once `GRADUATED`: the fill ratio the pool
+        /// was started at, which `claim` uses to work out each buyer's unmatched quote.
         uint256 progressU;
         uint256 initialShares;
     }
@@ -186,6 +190,9 @@ contract IndexFairLaunch {
         public contributed;
     /// Locked `IDX` LP shares held by this contract when not staked into `DaoTreasuryHook`.
     mapping(uint256 id => uint256) public lockedLp;
+    /// True once any launch selling `newToken` here has graduated. `TeamTokenLocker` reads it so
+    /// a lock linked to another launch of the same token cannot be reclaimed after graduation.
+    mapping(address newToken => bool) public tokenGraduated;
     bool internal transient _locked;
 
     error ZeroAddress();
@@ -376,7 +383,7 @@ contract IndexFairLaunch {
         grossIn = netIn + fee + lpFee;
 
         bool allFilled;
-        (newOut, allFilled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
+        (newOut, allFilled) = _recordBuy(launchId, cfg, slot - 1, beneficiary, netIn, minNewOut);
         emit Bought(
             launchId, beneficiary, quoteToken, grossIn, netIn, fee, lpFee, newOut, cfg.progressU
         );
@@ -411,12 +418,19 @@ contract IndexFairLaunch {
     function _recordBuy(
         uint256 launchId,
         LaunchConfig storage cfg,
+        uint8 idx,
         address beneficiary,
+        uint256 netIn,
         uint256 minNewOut
     ) internal returns (uint256 newOut, bool allFilled) {
-        uint256 newU;
-        (newU, allFilled) = _recomputeProgress(launchId);
-        newOut = _advanceCurve(cfg, newU, allFilled);
+        (cfg.progressU, allFilled) = _recomputeProgress(launchId);
+        // Fixed price: each buy is priced on its own amount, rounded down, so no wallet ever
+        // holds more than it paid for. Rounding dust stays unsold and leaves with the unused
+        // tokens at graduation. Only a buy that fills its quote token may round to nothing.
+        QuoteAsset storage qa = _quotes[launchId][idx];
+        newOut = _newFor(cfg, qa, netIn, false);
+        if (newOut == 0 && qa.raised != qa.target) revert ZeroAmount();
+        cfg.remainingSale -= uint128(newOut);
         if (newOut < minNewOut) revert Slippage();
 
         uint256 nextPurchased = purchasedNew[launchId][beneficiary] + newOut;
@@ -445,26 +459,25 @@ contract IndexFairLaunch {
 
         // Checked subtraction: a seller can only take out what they put in, in the same token.
         contributed[launchId][msg.sender][quoteToken] -= quoteAmount;
-        _quotes[launchId][slot - 1].raised -= uint128(quoteAmount);
+        QuoteAsset storage qa = _quotes[launchId][slot - 1];
+        qa.raised -= uint128(quoteAmount);
+        (cfg.progressU,) = _recomputeProgress(launchId);
 
-        (uint256 newU,) = _recomputeProgress(launchId);
-        uint256 rem = cfg.remainingSale;
-        uint256 sale = cfg.saleAllocation;
-        newIn = sale - sale.fullMulDiv(newU, WAD) - rem;
+        // Priced on this sell's own amount and rounded up, against the seller; capped at
+        // what the seller holds, which buys rounded down.
+        newIn = _newFor(cfg, qa, quoteAmount, true);
         uint256 held = purchasedNew[launchId][msg.sender];
         if (newIn > held) newIn = held;
         if (newIn == 0) revert ZeroAmount();
         // What leaves the seller is exactly what returns to the sale.
         purchasedNew[launchId][msg.sender] = held - newIn;
-        cfg.remainingSale = uint128(rem + newIn);
-        cfg.progressU = newU;
+        cfg.remainingSale += uint128(newIn);
 
         // The sell fee joins the buy fees, after the launchpad takes its usual rate out of it;
         // the seller gets the rest of their principal.
         uint256 fee = quoteAmount * cfg.sellFeeBps / BPS;
         uint256 lpFee = quoteAmount * cfg.launchpadFeeBps / BPS;
         if (lpFee > fee) lpFee = fee;
-        QuoteAsset storage qa = _quotes[launchId][slot - 1];
         qa.accruedFees += uint128(fee - lpFee);
         qa.launchpadFees += uint128(lpFee);
         _transfer(quoteToken, msg.sender, quoteAmount - fee);
@@ -495,19 +508,28 @@ contract IndexFairLaunch {
         _graduate(launchId, cfg, fMinWad);
     }
 
-    /// @notice Claims a buyer's escrowed `newToken` allocation after graduation.
+    /// @notice Claims a buyer's escrowed `newToken` after graduation. After a soft-cap graduation
+    /// it also pays back, in the tokens they paid with, the part of their contribution that was
+    /// not matched into the pool, and they keep only the `newToken` the matched part bought.
     function claim(uint256 launchId) external nonReentrant returns (uint256 amount) {
         LaunchConfig storage cfg = _loadLaunch(launchId);
         if (cfg.state != LaunchState.GRADUATED) revert InvalidState();
+        // After a soft-cap graduation the quote that was not matched into the pool goes back to
+        // the buyers who paid it, and the `newToken` it bought is set aside for `reclaim`.
+        (uint256 back, bool any) = _payBack(launchId, cfg, false);
         amount = purchasedNew[launchId][msg.sender];
-        if (amount == 0) revert NothingToClaim();
+        if (amount == 0 && !any) revert NothingToClaim();
+        if (back > amount) back = amount;
         purchasedNew[launchId][msg.sender] = 0;
-        _transfer(cfg.newToken, msg.sender, amount);
+        cfg.remainingSale += uint128(back);
+        amount -= back;
+        if (amount != 0) _transfer(cfg.newToken, msg.sender, amount);
         emit Claimed(launchId, msg.sender, amount);
     }
 
     /// @notice Permissionlessly expires a launch after `deadline` if liquidity targets were not met.
-    /// Returns 100% of escrowed `newToken` to `creator`, settles buy fees, and opens 1:1 refunds.
+    /// Settles buy fees and opens 1:1 refunds; the creator then takes the escrowed `newToken`
+    /// back with `reclaim`.
     function expire(uint256 launchId) external nonReentrant {
         LaunchConfig storage cfg = _loadLaunch(launchId);
         if (cfg.state != LaunchState.ACTIVE) revert InvalidState();
@@ -537,9 +559,29 @@ contract IndexFairLaunch {
             _tryTransfer(qs[i].token, cfg.treasuryRecipient, fees - protoCut);
         }
 
-        uint256 totalNew = uint256(cfg.saleAllocation) + uint256(cfg.lpReserve);
-        _transfer(cfg.newToken, cfg.creator, totalNew);
-        emit LaunchExpired(launchId, totalNew);
+        emit LaunchExpired(launchId, uint256(cfg.saleAllocation) + cfg.lpReserve);
+    }
+
+    /// @notice After expiry, sends the creator's escrowed `newToken` to `to`; after a soft-cap
+    /// graduation, the `newToken` that claims set aside. Pulled here and never pushed, so a
+    /// token or creator that cannot receive never blocks buyers.
+    function reclaim(uint256 launchId, address to) external nonReentrant {
+        LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state == LaunchState.ACTIVE) revert InvalidState();
+        if (msg.sender != cfg.creator) revert NotRecipient();
+        uint256 amount;
+        if (cfg.state == LaunchState.EXPIRED) {
+            amount = uint256(cfg.saleAllocation) + cfg.lpReserve;
+            cfg.saleAllocation = 0;
+            cfg.lpReserve = 0;
+        } else {
+            // Graduated: what claims set aside against refunded quote, disposed like unsold.
+            amount = cfg.remainingSale;
+            cfg.remainingSale = 0;
+            if (cfg.burnUnsold) to = DEAD;
+        }
+        if (amount == 0) revert NothingToClaim();
+        _transfer(cfg.newToken, to, amount);
     }
 
     /// @notice Refunds 100% of a buyer's net contributed quote token(s) after launch expiration.
@@ -547,20 +589,48 @@ contract IndexFairLaunch {
         LaunchConfig storage cfg = _loadLaunch(launchId);
         if (cfg.state != LaunchState.EXPIRED) revert InvalidState();
 
-        QuoteAsset[] storage qs = _quotes[launchId];
-        bool any;
-        for (uint256 i; i < qs.length; i++) {
-            address tok = qs[i].token;
-            uint256 amt = contributed[launchId][msg.sender][tok];
-            if (amt == 0) continue;
-            any = true;
-            contributed[launchId][msg.sender][tok] = 0;
-            qs[i].raised -= uint128(amt);
-            _transfer(tok, msg.sender, amt);
-        }
+        (, bool any) = _payBack(launchId, cfg, true);
         if (!any) revert NothingToClaim();
         purchasedNew[launchId][msg.sender] = 0;
         emit Refunded(launchId, msg.sender);
+    }
+
+    /// Pays the caller back out of their own contributions, token by token: all of it after
+    /// expiry (`all`), otherwise the share that graduation did not match into the pool, which
+    /// is the same for everyone because `raised` no longer moves. Returns the `newToken` that
+    /// paid-back share bought, rounded up.
+    function _payBack(uint256 launchId, LaunchConfig storage cfg, bool all)
+        internal
+        returns (uint256 newBack, bool any)
+    {
+        QuoteAsset[] storage qs = _quotes[launchId];
+        for (uint256 i; i < qs.length; i++) {
+            QuoteAsset storage qa = qs[i];
+            address tok = qa.token;
+            uint256 amt = contributed[launchId][msg.sender][tok];
+            if (amt == 0) continue;
+            contributed[launchId][msg.sender][tok] = 0;
+            if (all) {
+                qa.raised -= uint128(amt);
+            } else {
+                amt = amt.fullMulDiv(qa.raised - _matched(cfg, qa), qa.raised);
+                if (amt == 0) continue;
+                newBack += _newFor(cfg, qa, amt, true);
+            }
+            any = true;
+            _transfer(tok, msg.sender, amt);
+        }
+    }
+
+    /// The part of a quote token's raise that graduation uses: its target at the graduating
+    /// fill (`progressU` holds it once graduated), never more than was raised.
+    function _matched(LaunchConfig storage cfg, QuoteAsset storage qa)
+        internal
+        view
+        returns (uint256 m)
+    {
+        m = uint256(qa.target).fullMulDiv(cfg.progressU, WAD);
+        if (m > qa.raised) m = qa.raised;
     }
 
     /// @notice Withdraws unlocked `IDX` LP shares held by this contract (`NONE`/`CUSTOM_CALLBACK`,
@@ -721,7 +791,7 @@ contract IndexFairLaunch {
                 newWeight = p.weights[i];
                 cfg.newWeight = uint64(newWeight);
                 if (p.quoteTargets[i] != 0) revert InvalidConfig();
-            } else if (p.quoteTargets[i] == 0) {
+            } else if (p.quoteTargets[i] == 0 || p.quoteTargets[i] > type(uint112).max) {
                 revert InvalidConfig();
             }
         }
@@ -891,19 +961,16 @@ contract IndexFairLaunch {
         }
     }
 
-    function _advanceCurve(LaunchConfig storage cfg, uint256 newU, bool allFilled)
+    /// `newToken` for `amount` of a quote token at the sale price: that token's weighted share
+    /// of the allocation, pro rata to its target.
+    function _newFor(LaunchConfig storage cfg, QuoteAsset storage qa, uint256 amount, bool up)
         internal
-        returns (uint256 newOut)
+        view
+        returns (uint256)
     {
-        // Sold so far is the same share of the allocation as the raise is of its target,
-        // rounded down; the last buy takes whatever is left.
-        uint256 rem = cfg.remainingSale;
-        uint256 sale = cfg.saleAllocation;
-        uint256 nextRem = allFilled ? 0 : sale - sale.fullMulDiv(newU, WAD);
-        if (nextRem > rem) nextRem = rem;
-        cfg.progressU = newU;
-        cfg.remainingSale = uint128(nextRem);
-        return rem - nextRem;
+        uint256 num = uint256(cfg.saleAllocation) * qa.quoteWeightWad;
+        uint256 den = uint256(qa.target) * WAD;
+        return up ? num.fullMulDivUp(amount, den) : num.fullMulDiv(amount, den);
     }
 
     // -------------------------------------------------------------------------
@@ -912,9 +979,11 @@ contract IndexFairLaunch {
 
     function _graduate(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad) internal {
         cfg.state = LaunchState.GRADUATED;
+        tokenGraduated[cfg.newToken] = true;
+        cfg.progressU = fGrad;
 
         (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal) =
-            _prepareStartAmounts(launchId, cfg, fGrad);
+            _prepareStartAmounts(launchId, cfg);
 
         // Start IndexPool at exact target weights and the sale price.
         uint256 shares =
@@ -940,7 +1009,7 @@ contract IndexFairLaunch {
         emit Graduated(launchId, pool, fGrad, lpNew, idxBal);
     }
 
-    function _prepareStartAmounts(uint256 launchId, LaunchConfig storage cfg, uint256 fGrad)
+    function _prepareStartAmounts(uint256 launchId, LaunchConfig storage cfg)
         internal
         view
         returns (uint256[] memory amounts, uint256 lpNew, uint256 minScaledBal)
@@ -950,16 +1019,14 @@ contract IndexFairLaunch {
 
         QuoteAsset[] storage qs = _quotes[launchId];
         for (uint256 i; i < qs.length; i++) {
-            uint256 matched = uint256(qs[i].target).fullMulDiv(fGrad, WAD);
-            if (matched > qs[i].raised) matched = qs[i].raised;
-            uint256 lpQuote = matched.fullMulDiv(cfg.lpQuoteBps, BPS);
+            uint256 lpQuote = _matched(cfg, qs[i]).fullMulDiv(cfg.lpQuoteBps, BPS);
             amounts[qs[i].poolIndex] = lpQuote;
             uint256 scaled = lpQuote * (10 ** (18 - IERC20Decimals(qs[i].token).decimals()));
             if (scaled < minScaledBal) minScaledBal = scaled;
         }
 
         // Same price at any fill: the reserve scales with the matched share of the raise.
-        lpNew = uint256(cfg.lpReserve).fullMulDiv(fGrad, WAD);
+        lpNew = uint256(cfg.lpReserve).fullMulDiv(cfg.progressU, WAD);
         amounts[cfg.newIndex] = lpNew;
         uint256 scaledNew = lpNew * (10 ** (18 - IERC20Decimals(cfg.newToken).decimals()));
         if (scaledNew < minScaledBal) minScaledBal = scaledNew;
@@ -1053,7 +1120,7 @@ contract IndexFairLaunch {
             }
 
             // Split non-LP raised quote tokens between DaoTreasuryHook buffer and treasuryRecipient.
-            uint256 rest = uint256(qs[i].raised) - startAmounts[qs[i].poolIndex];
+            uint256 rest = _matched(cfg, qs[i]) - startAmounts[qs[i].poolIndex];
             uint256 toBuf;
             uint256 toTreas;
             if (rest != 0) {
@@ -1086,7 +1153,7 @@ contract IndexFairLaunch {
         QuoteAsset[] storage qs = _quotes[launchId];
         for (uint256 i; i < qs.length; i++) {
             address tok = qs[i].token;
-            uint256 toTreas = uint256(qs[i].raised) - startAmounts[qs[i].poolIndex];
+            uint256 toTreas = _matched(cfg, qs[i]) - startAmounts[qs[i].poolIndex];
             uint256 fees = qs[i].accruedFees;
             if (fees != 0) {
                 qs[i].accruedFees = 0;

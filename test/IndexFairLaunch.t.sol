@@ -293,9 +293,11 @@ contract IndexFairLaunchTest is Test {
         assertEq(launcher.claim(id), bobNew);
         vm.prank(charlie);
         assertEq(launcher.claim(id), charlieNew);
-        assertEq(
-            aliceNew + bobNew + charlieNew, 600_000e18, "100% of saleAllocation distributed"
+        // Each buy rounds down on its own; the dust is disposed of with the unused tokens.
+        assertApproxEqAbs(
+            aliceNew + bobNew + charlieNew, 600_000e18, 1e6, "saleAllocation distributed"
         );
+        assertEq(newTok.balanceOf(address(launcher)), 0, "no NEW left in the launcher");
         assertEq(newTok.balanceOf(address(launcher)), 0, "zero NEW stranded in launcher");
 
         // 4) Live trading: after TWAP warmup, Alice dumps NEW -> WETH and DaoTreasuryHook
@@ -415,10 +417,19 @@ contract IndexFairLaunchTest is Test {
             "soft-cap graduation preserves exact live curve spot price"
         );
 
-        // Surplus above 55% f_min (15 WETH + 10k USDC) routed into DaoTreasuryHook buffers!
-        assertEq(daoHook.tokenInfoOf(address(pool), address(weth)).held, 15e18);
-        assertEq(daoHook.tokenInfoOf(address(pool), address(usdc)).held, 10_000e6);
+        // Surplus above 55% f_min (15 WETH + 10k USDC) is not routed to the buyback buffers...
+        assertEq(daoHook.tokenInfoOf(address(pool), address(weth)).held, 0);
+        assertEq(daoHook.tokenInfoOf(address(pool), address(usdc)).held, 0);
         assertEq(daoHook.tokenInfoOf(address(pool), address(wbtc)).held, 0);
+        // ...it goes back to the buyers who paid it, when they claim.
+        uint256 aliceWeth = weth.balanceOf(alice);
+        uint256 bobUsdc = usdc.balanceOf(bob);
+        vm.prank(alice);
+        launcher.claim(id);
+        vm.prank(bob);
+        launcher.claim(id);
+        assertEq(weth.balanceOf(alice) - aliceWeth, 15e18, "unmatched WETH paid back");
+        assertEq(usdc.balanceOf(bob) - bobUsdc, 10_000e6, "unmatched USDC paid back");
 
         // Unsold NEW burned to DEAD!
         assertGt(newTok.balanceOf(BURN), 0, "unsold NEW burned on soft-cap graduation");
@@ -462,6 +473,8 @@ contract IndexFairLaunchTest is Test {
         launcher.graduate(id);
 
         launcher.expire(id);
+        vm.prank(creator);
+        launcher.reclaim(id, creator);
 
         // Creator reclaimed 100% of NEW; buy fees settled to protocol (15%) + treasury (85%).
         assertEq(newTok.balanceOf(creator), 1_000_000e18, "creator reclaimed 100% of NEW");
@@ -798,6 +811,8 @@ contract IndexFairLaunchTest is Test {
         assertEq(weth.balanceOf(address(launcher)), 0, "exact WETH solvency");
         assertEq(usdc.balanceOf(address(launcher)), 0, "exact USDC solvency");
         assertEq(wbtc.balanceOf(address(launcher)), 0, "exact WBTC solvency");
+        vm.prank(creator);
+        launcher.reclaim(id, creator);
         assertEq(newTok.balanceOf(address(launcher)), 0, "exact NEW solvency");
     }
 }

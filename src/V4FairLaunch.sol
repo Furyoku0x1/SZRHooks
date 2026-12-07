@@ -28,8 +28,9 @@ import {
 ///   4. Routes launch fees + optional `bufferQuoteBps` and ongoing permissionless `collectFees()`
 ///      directly into a linked `DaoTreasuryHook` (wrapping native ETH to WETH automatically) or a
 ///      configured treasury/fee recipient.
-///   5. If the launch misses its liquidity target by `deadline`, returns 100% of `newToken` to the
-///      creator and opens exact 1:1 `refund()` in the original quote asset (ERC-20 or native ETH).
+///   5. If the launch misses its liquidity target by `deadline`, opens exact 1:1 `refund()` in
+///      the original quote asset (ERC-20 or native ETH); the creator takes the escrowed
+///      `newToken` back with `reclaim()`.
 contract V4FairLaunch is IV4UnlockCallback {
     using FixedPointMathLib for uint256;
 
@@ -47,7 +48,7 @@ contract V4FairLaunch is IV4UnlockCallback {
         int24 v4TickSpacing;
         /// Any Uniswap v4 Hook address (`address(0)` for hookless v4 pool).
         address v4Hooks;
-        /// Leave both 0 for full-range usable ticks, or specify custom tick bounds.
+        /// Must both be 0: the position is always full range.
         int24 tickLower;
         int24 tickUpper;
         bool callHookInit;
@@ -178,6 +179,9 @@ contract V4FairLaunch is IV4UnlockCallback {
     mapping(uint256 id => mapping(address buyer => uint256)) public purchasedNew;
     /// Exact net quote principal contributed per buyer (1:1 refundable on `EXPIRED`).
     mapping(uint256 id => mapping(address buyer => uint256)) public contributed;
+    /// True once any launch selling `newToken` here has graduated. `TeamTokenLocker` reads it so
+    /// a lock linked to another launch of the same token cannot be reclaimed after graduation.
+    mapping(address newToken => bool) public tokenGraduated;
 
     bytes32 internal transient expectedCallback;
     bool internal transient _locked;
@@ -261,9 +265,11 @@ contract V4FairLaunch is IV4UnlockCallback {
         IV4PositionManager positionManager_,
         IPermit2 permit2_
     ) {
-        if (address(poolManager_) == address(0) || protocol_ == address(0)) {
-            revert ZeroAddress();
-        }
+        if (
+            address(poolManager_) == address(0) || protocol_ == address(0)
+                || (address(positionManager_) == address(0))
+                    != (address(permit2_) == address(0))
+        ) revert ZeroAddress();
         poolManager = poolManager_;
         weth = weth_;
         protocol = protocol_;
@@ -387,7 +393,7 @@ contract V4FairLaunch is IV4UnlockCallback {
         grossIn = netIn + fee + lpFee;
 
         bool filled;
-        (newOut, filled) = _recordBuy(launchId, cfg, beneficiary, minNewOut);
+        (newOut, filled) = _recordBuy(launchId, cfg, beneficiary, netIn, minNewOut);
         emit Bought(
             launchId,
             beneficiary,
@@ -428,17 +434,16 @@ contract V4FairLaunch is IV4UnlockCallback {
         uint256 launchId,
         V4LaunchConfig storage cfg,
         address beneficiary,
+        uint256 netIn,
         uint256 minNewOut
     ) internal returns (uint256 newOut, bool filled) {
         filled = cfg.raised == cfg.quoteTarget;
-        // Fixed price: sold so far is the same share of the allocation as `raised` is of the
-        // target, rounded down; the filling buy takes whatever is left.
-        uint256 rem = cfg.remainingSale;
-        uint256 sale = cfg.saleAllocation;
-        uint256 nextRem = filled ? 0 : sale - sale.fullMulDiv(cfg.raised, cfg.quoteTarget);
-        if (nextRem > rem) nextRem = rem; // a sell can leave `rem` a few wei under the formula
-        cfg.remainingSale = uint128(nextRem);
-        newOut = rem - nextRem;
+        // Fixed price: each buy is priced on its own amount, rounded down, so no wallet ever
+        // holds more than it paid for. Rounding dust stays unsold and leaves with the unused
+        // tokens at graduation. Only the buy that fills the cap may round to nothing.
+        newOut = netIn.fullMulDiv(cfg.saleAllocation, cfg.quoteTarget);
+        if (newOut == 0 && !filled) revert ZeroAmount();
+        cfg.remainingSale -= uint128(newOut);
         if (newOut < minNewOut) revert Slippage();
 
         uint256 nextPurchased = purchasedNew[launchId][beneficiary] + newOut;
@@ -467,15 +472,15 @@ contract V4FairLaunch is IV4UnlockCallback {
         contributed[launchId][msg.sender] -= quoteAmount;
         cfg.raised -= uint128(quoteAmount);
 
-        uint256 rem = cfg.remainingSale;
-        uint256 sale = cfg.saleAllocation;
-        newIn = sale - sale.fullMulDiv(cfg.raised, cfg.quoteTarget) - rem;
+        // Priced on this sell's own amount and rounded up, against the seller; capped at
+        // what the seller holds, which buys rounded down.
+        newIn = quoteAmount.fullMulDivUp(cfg.saleAllocation, cfg.quoteTarget);
         uint256 held = purchasedNew[launchId][msg.sender];
         if (newIn > held) newIn = held;
         if (newIn == 0) revert ZeroAmount();
         // What leaves the seller is exactly what returns to the sale.
         purchasedNew[launchId][msg.sender] = held - newIn;
-        cfg.remainingSale = uint128(rem + newIn);
+        cfg.remainingSale += uint128(newIn);
 
         // The sell fee joins the buy fees, after the launchpad takes its usual rate out of it;
         // the seller gets the rest of their principal.
@@ -549,9 +554,20 @@ contract V4FairLaunch is IV4UnlockCallback {
             _trySend(cfg.quoteToken, cfg.treasuryRecipient, fees - protoCut);
         }
 
-        uint256 totalNew = uint256(cfg.saleAllocation) + cfg.lpReserve;
-        _transfer(cfg.newToken, cfg.creator, totalNew);
-        emit LaunchExpired(launchId, totalNew);
+        emit LaunchExpired(launchId, uint256(cfg.saleAllocation) + cfg.lpReserve);
+    }
+
+    /// @notice After expiry, sends the creator's escrowed `newToken` to `to`. Pulled here and
+    /// not pushed in `expire`, so a token that cannot move never blocks buyers' refunds.
+    function reclaim(uint256 launchId, address to) external nonReentrant {
+        V4LaunchConfig storage cfg = _loadLaunch(launchId);
+        if (cfg.state != LaunchState.EXPIRED) revert InvalidState();
+        if (msg.sender != cfg.creator) revert NotLpOwner();
+        uint256 amount = uint256(cfg.saleAllocation) + cfg.lpReserve;
+        if (amount == 0) revert NothingToClaim();
+        cfg.saleAllocation = 0;
+        cfg.lpReserve = 0;
+        _transfer(cfg.newToken, to, amount);
     }
 
     /// @notice Refunds 100% of a buyer's exact contributed quote principal (ERC-20 or native ETH).
@@ -786,6 +802,7 @@ contract V4FairLaunch is IV4UnlockCallback {
 
     function _graduate(uint256 launchId, V4LaunchConfig storage cfg) internal {
         cfg.state = LaunchState.GRADUATED;
+        tokenGraduated[cfg.newToken] = true;
 
         uint256 availNew = uint256(cfg.lpReserve) + cfg.remainingSale;
         (uint256 actualNew, uint256 actualQuote, uint128 liquidity) =
@@ -866,17 +883,24 @@ contract V4FairLaunch is IV4UnlockCallback {
         paid0 = _balance(c0);
         paid1 = _balance(c1);
 
+        // SWEEP returns the PositionManager's whole ETH balance, which anyone can pad, so it is
+        // only used for native ETH and whatever was parked there first is counted back out.
+        bool native = c0 == address(0);
         uint256 value;
-        if (c0 == address(0)) value = amt0;
-        else _permit(c0, amt0);
+        if (native) {
+            value = amt0;
+            paid0 += address(positionManager).balance;
+        } else {
+            _permit(c0, amt0);
+        }
         _permit(c1, amt1);
 
-        bytes[] memory params = new bytes[](3);
+        bytes[] memory params = new bytes[](native ? 3 : 2);
         params[0] = _mintParams(launchId, cfg, liquidity, amt0, amt1);
         params[1] = abi.encode(c0, c1);
-        params[2] = abi.encode(address(0), address(this));
+        if (native) params[2] = abi.encode(address(0), address(this));
         positionManager.modifyLiquidities{ value: value }(
-            abi.encode(hex"020d14", params), block.timestamp
+            abi.encode(native ? bytes(hex"020d14") : bytes(hex"020d"), params), block.timestamp
         );
 
         paid0 -= _balance(c0);
@@ -1063,14 +1087,11 @@ contract V4FairLaunch is IV4UnlockCallback {
         pure
         returns (int24 tl, int24 tu)
     {
-        int24 minUsable = (MIN_TICK / spacing) * spacing;
-        int24 maxUsable = (MAX_TICK / spacing) * spacing;
-        if (lower == 0 && upper == 0) return (minUsable, maxUsable);
-        if (lower >= upper || lower % spacing != 0 || upper % spacing != 0) {
-            revert InvalidRange();
-        }
-        if (lower < minUsable || upper > maxUsable) revert InvalidRange();
-        return (lower, upper);
+        // Full range only (both ticks zero): the seed maths assumes it, and a narrower range
+        // would leave most of the LP's share of the raise outside the pool.
+        tl = (MIN_TICK / spacing) * spacing;
+        tu = (MAX_TICK / spacing) * spacing;
+        if (lower != 0 || upper != 0 || tl >= tu) revert InvalidRange();
     }
 
     function _initCurve(V4LaunchConfig storage cfg, uint128 saleAllocation, uint16 lpQuoteBps)

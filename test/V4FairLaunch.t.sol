@@ -450,6 +450,8 @@ contract V4FairLaunchTest is Test {
 
         vm.warp(v4Launcher.launchOf(id).deadline + 1);
         v4Launcher.expire(id);
+        vm.prank(creator);
+        v4Launcher.reclaim(id, creator);
 
         assertEq(newTok.balanceOf(creator), 360_000e18, "creator reclaimed 100% of NEW");
 
@@ -661,6 +663,8 @@ contract V4FairLaunchTest is Test {
         }
 
         assertEq(address(v4Launcher).balance, 0, "exact ETH solvency");
+        vm.prank(creator);
+        v4Launcher.reclaim(id, creator);
         assertEq(newTok.balanceOf(address(v4Launcher)), 0, "exact NEW solvency");
     }
 }

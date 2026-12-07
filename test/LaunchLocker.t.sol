@@ -179,8 +179,29 @@ contract V4LockerTest is V4FairLaunchTest {
         assertEq(address(posm).balance, 0, "unused ETH swept back");
     }
 
+    /// The PositionManager sweeps its whole ETH balance and anyone can park ETH on it, so the
+    /// launcher must not let that upset what it thinks it paid.
+    function testStrayEthOnPositionManagerCannotBlockGraduation() public {
+        _useLockerLauncher();
+        V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
+        p.lpLocker = locker;
+        uint256 id = _create(p);
+
+        vm.deal(address(posm), 500 ether); // more than the mint will use
+        uint256 pmEthBefore = address(v4pm).balance;
+        vm.prank(bob);
+        v4Launcher.buy{ value: 200 ether }(id, 200 ether, 1, bob, vm.getBlockTimestamp());
+
+        assertEq(
+            uint256(v4Launcher.launchOf(id).state), uint256(V4FairLaunch.LaunchState.GRADUATED)
+        );
+        assertApproxEqRel(address(v4pm).balance - pmEthBefore, 80 ether, 0.0001e18, "80% to LP");
+        assertEq(posm.ownerOf(1), locker);
+    }
+
     function testErc20LaunchMintsLpNftToLockerThroughPermit2() public {
         _useLockerLauncher();
+        vm.deal(address(posm), 1 ether); // an ERC-20 launch must not sweep ETH at all
         V4FairLaunch.V4LaunchParams memory p = _baseNativeEthParams();
         p.quoteToken = address(usdc);
         p.v4Hooks = address(0);
@@ -201,6 +222,8 @@ contract V4LockerTest is V4FairLaunchTest {
         v4Launcher.buy(id, 200_000e6, 1, alice, vm.getBlockTimestamp());
 
         assertEq(posm.ownerOf(1), locker);
+        assertEq(address(posm).balance, 1 ether, "stray ETH left alone");
+        assertEq(address(v4Launcher).balance, 0);
         assertApproxEqRel(usdc.balanceOf(address(v4pm)), 200_000e6, 0.0001e18, "USDC in pool");
         assertApproxEqRel(newTok.balanceOf(address(v4pm)), 200_000e18, 0.0001e18, "NEW in pool");
         vm.prank(alice);
@@ -257,7 +280,7 @@ contract IndexLockerTest is IndexFairLaunchTest {
         (, uint256 late) =
             launcher.buy(id, address(usdc), 10_000e6, 1, alice, vm.getBlockTimestamp());
         assertApproxEqRel(first, 10_000e18, 1e6, "10,000 USDC buys 10,000 NEW");
-        assertApproxEqRel(late, first, 1e6, "same price late in the sale");
+        assertEq(late, first, "same price late in the sale");
 
         vm.prank(alice);
         launcher.buy(id, address(usdc), 180_000e6, 1, alice, vm.getBlockTimestamp());

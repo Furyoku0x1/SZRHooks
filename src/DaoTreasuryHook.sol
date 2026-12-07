@@ -444,7 +444,9 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
         bool wasEmpty = st.totalStaked == 0;
         st.totalStaked += uint128(shares);
         lpStaked[pool][msg.sender] += shares;
-        if (wasEmpty && st.queuedRewards != 0) _startStream(pool, st, st.queuedRewards, 0);
+        if (wasEmpty && st.queuedRewards != 0) {
+            _startStream(pool, st, st.queuedRewards, 0, st.rewardDuration);
+        }
 
         emit LpStaked(pool, msg.sender, shares);
     }
@@ -819,10 +821,10 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
         );
         uint256 cap = info.capSpotWad;
         if (cap != 0 && spot > cap) {
-            // Same time-weighted step and upward clamp as the EWMA below.
-            uint256 capUp = cap + _mulDiv(spot - cap, weight, window);
+            // Same bounded observation and time-weighted step as the EWMA below.
             uint256 capMax = _mulDiv(cap, BPS + MAX_UP_STEP_BPS, BPS);
-            info.capSpotWad = capUp < capMax ? capUp : capMax;
+            info.capSpotWad =
+                cap + _mulDiv((spot < capMax ? spot : capMax) - cap, weight, window);
         } else {
             info.capSpotWad = spot;
         }
@@ -831,12 +833,12 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
             info.ewmaPriceWad = spot;
             return;
         }
-        uint256 next = _mulDiv(prev, window - weight, window) + _mulDiv(spot, weight, window);
-        // Asymmetric upward clamp: a single pumped block after a quiet period can raise EWMA by
-        // at most MAX_UP_STEP_BPS, while crashes lower EWMA smoothly without delay.
+        // Asymmetric upward clamp, applied to the observed price before it is time-weighted: the
+        // EWMA can rise by at most MAX_UP_STEP_BPS per full window, so a pump of any size moves
+        // it by only its share of one block. Crashes lower the EWMA smoothly without delay.
         uint256 maxUp = _mulDiv(prev, BPS + MAX_UP_STEP_BPS, BPS);
-        if (next > maxUp) next = maxUp;
-        info.ewmaPriceWad = next;
+        info.ewmaPriceWad = _mulDiv(prev, window - weight, window)
+            + _mulDiv(spot < maxUp ? spot : maxUp, weight, window);
     }
 
     /// @dev Prefers `tokenOut` (directly restoring the pair just sold); otherwise selects the
@@ -1036,14 +1038,24 @@ contract DaoTreasuryHook is IIndexHook, IIndexHookCalls {
             emit RewardsNotified(pool, amount, 0);
             return;
         }
-        _startStream(pool, st, total, amount);
+        // What is still streaming keeps the time it had left and only the new amount gets a
+        // full period (the weighted average of the two), so dust cannot stretch the stream.
+        uint256 dur = st.rewardDuration;
+        if (leftover != 0) {
+            dur = (leftover * (st.periodFinish - block.timestamp) + (total - leftover) * dur)
+                / total;
+        }
+        _startStream(pool, st, total, amount, dur);
     }
 
-    function _startStream(address pool, RewardState storage st, uint256 total, uint256 notified)
-        internal
-    {
+    function _startStream(
+        address pool,
+        RewardState storage st,
+        uint256 total,
+        uint256 notified,
+        uint256 dur
+    ) internal {
         st.queuedRewards = 0;
-        uint256 dur = st.rewardDuration;
         st.rewardRateScaled = _mulDiv(total, RAY, dur);
         st.lastUpdateTime = uint64(block.timestamp);
         uint64 finish = uint64(block.timestamp) + uint64(dur);

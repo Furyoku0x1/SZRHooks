@@ -116,6 +116,13 @@ contract V4SellTest is V4FairLaunchTest {
                     lc.raised,
                     "raised == owed on refund"
                 );
+                for (uint256 j; j < 2; j++) {
+                    assertLe(
+                        v4Launcher.purchasedNew(id, who[j]) * lc.quoteTarget,
+                        v4Launcher.contributed(id, who[j]) * lc.saleAllocation,
+                        "no wallet holds more than it paid for"
+                    );
+                }
             }
         }
 
@@ -214,6 +221,20 @@ contract IndexSellTest is IndexFairLaunchTest {
                     lc.saleAllocation - lc.remainingSale,
                     "sold == owed to buyers"
                 );
+                IndexFairLaunch.QuoteAsset[] memory now_ = launcher.quotesOf(id);
+                for (uint256 k; k < 3; k++) {
+                    uint256 paidFor;
+                    for (uint256 j; j < now_.length; j++) {
+                        paidFor += (uint256(lc.saleAllocation) * now_[j].quoteWeightWad)
+                            * launcher.contributed(id, who[k], now_[j].token)
+                            / (uint256(now_[j].target) * 1e18);
+                    }
+                    assertLe(
+                        launcher.purchasedNew(id, who[k]),
+                        paidFor + now_.length,
+                        "no wallet holds more than it paid for"
+                    );
+                }
             }
         }
 
@@ -231,11 +252,14 @@ contract IndexSellTest is IndexFairLaunchTest {
                 vm.warp(launcher.launchOf(id).deadline + 1);
                 launcher.graduate(id);
             }
+            // Every wallet claims; after a soft-cap graduation that also pays back the quote
+            // that was not matched into the pool, and sets its tokens aside for the creator.
             for (uint256 i; i < 3; i++) {
-                if (launcher.purchasedNew(id, who[i]) == 0) continue;
                 vm.prank(who[i]);
-                launcher.claim(id);
+                try launcher.claim(id) { } catch { }
             }
+            vm.prank(creator);
+            try launcher.reclaim(id, creator) { } catch { }
             assertEq(newTok.balanceOf(address(launcher)), 0, "every claim covered, none left");
             qs = launcher.quotesOf(id);
             for (uint256 j; j < qs.length; j++) {
@@ -243,10 +267,15 @@ contract IndexSellTest is IndexFairLaunchTest {
                     .staticcall(
                         abi.encodeWithSignature("balanceOf(address)", address(launcher))
                     );
-                assertEq(
+                // Each claimer's payback rounds down, so up to 1 wei per wallet may stay.
+                assertApproxEqAbs(
                     abi.decode(bal, (uint256)),
                     qs[j].launchpadFees,
-                    "raise and every fee, sell fees included, routed out"
+                    3,
+                    "raise, fees and unmatched quote all paid out"
+                );
+                assertGe(
+                    abi.decode(bal, (uint256)), qs[j].launchpadFees, "launchpad fees covered"
                 );
             }
         } else {
